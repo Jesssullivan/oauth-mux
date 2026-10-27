@@ -47,6 +47,37 @@ class CacheTest(unittest.TestCase):
             (root / 'tools' / 'repository.py').write_text('repository-rule-two')
             self.assertNotEqual(first, graph_digest(root)[0])
 
+    def test_graph_binds_bazel_package_exclusions(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / 'BUILD.bazel').write_text('graph')
+            first, selected = graph_digest(root)
+            (root / '.bazelignore').write_text('captures\n')
+            second, selected = graph_digest(root)
+            self.assertNotEqual(first, second)
+            self.assertEqual(selected, ['.bazelignore', 'BUILD.bazel'])
+
+    def test_graph_refuses_input_replacement_during_digest(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / 'BUILD.bazel'
+            source.write_text('original')
+            original_open = os.open
+            replaced = False
+
+            def replacing_open(path, flags, *args, **kwargs):
+                nonlocal replaced
+                descriptor = original_open(path, flags, *args, **kwargs)
+                if Path(path) == source and not replaced:
+                    source.rename(root / 'retained-original')
+                    source.write_text('replacement')
+                    replaced = True
+                return descriptor
+
+            with patch('guard_cache.os.open', side_effect=replacing_open), self.assertRaises(ValueError):
+                graph_digest(root)
+            self.assertTrue(replaced)
+
     def test_key_binds_graph_and_tool_inputs(self):
         with tempfile.TemporaryDirectory() as directory:
             inputs = {'bazel': '/nix/store/example/bin/bazel', 'java': '/nix/store/jdk'}

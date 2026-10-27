@@ -49,13 +49,18 @@ class WorkspaceCustodyTest(unittest.TestCase):
             home = root / "Home with spaces"
             base = home / "Library" / "Application Support" / "OmuxProof"
             base.mkdir(parents=True, mode=0o700)
-            workspace = base / ".run-public123"
+            workspace = base / ".run-public12"
             workspace.mkdir(mode=0o700)
             original = validate_ancestry
             with patch("host_workspace.validate_ancestry", side_effect=lambda path, uid: original(path, uid, root)):
                 validate_workspace(workspace, base, home, os.getuid(), "Darwin")
                 with self.assertRaises(ValueError):
                     validate_workspace(home, base, home, os.getuid(), "Darwin")
+                for name in [".run-", ".run-short", ".run-toolong99", ".run-bad_char"]:
+                    with self.subTest(name=name), self.assertRaises(ValueError):
+                        validate_workspace(base / name, base, home, os.getuid(), "Darwin")
+                with self.assertRaises(ValueError):
+                    validate_workspace(workspace, base, home, os.getuid(), "Plan9")
 
     def test_linux_outside_home_state_requires_safe_ancestry(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -64,7 +69,7 @@ class WorkspaceCustodyTest(unittest.TestCase):
             home.mkdir(mode=0o700)
             base = root / "operator-state" / "omux-proof"
             base.mkdir(parents=True, mode=0o700)
-            workspace = base / ".run-public123"
+            workspace = base / ".run-public12"
             workspace.mkdir(mode=0o700)
             original = validate_ancestry
             with patch("host_workspace.validate_ancestry", side_effect=lambda path, uid: original(path, uid, root)):

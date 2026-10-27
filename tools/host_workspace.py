@@ -2,6 +2,7 @@
 import argparse
 import os
 from pathlib import Path
+import re
 import stat
 
 
@@ -28,11 +29,13 @@ def validate_workspace(workspace, base, home, uid, platform):
     validate_ancestry(home, uid)
     if os.lstat(home).st_uid != uid:
         raise ValueError("HOME authority must be owned")
+    if platform not in {"Linux", "Darwin"}:
+        raise ValueError("unrecognized proof platform")
     if base.name != ("OmuxProof" if platform == "Darwin" else "omux-proof"):
         raise ValueError("unrecognized proof base")
     if platform == "Darwin" and base != home / "Library" / "Application Support" / "OmuxProof":
         raise ValueError("Darwin proof base must use its fixed user state path")
-    if workspace.parent != base or not workspace.name.startswith(".run-") or len(workspace.name) > 64:
+    if workspace.parent != base or not re.fullmatch(r"\.run-[A-Za-z0-9]{8}", workspace.name):
         raise ValueError("workspace must be a dedicated proof child")
     validate_ancestry(workspace, uid)
     safe_directory(base, uid, private=True)
