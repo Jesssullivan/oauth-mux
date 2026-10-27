@@ -130,14 +130,9 @@ pub fn matches(scope: Scope, request: Request) bool {
     if (scope.username) |username| if (request.username) |requested| {
         if (!std.mem.eql(u8, username, requested)) return false;
     };
-    if (scope.path) |path| {
-        const requested = request.path orelse return false;
-        if (!validPath(path) or !validPath(requested)) return false;
-        if (!std.mem.eql(u8, path, requested)) {
-            if (!std.mem.startsWith(u8, requested, path) or requested.len <= path.len or requested[path.len] != '/') return false;
-        }
-    }
-    return true;
+    const path = scope.path orelse return false;
+    const requested = request.path orelse return false;
+    return validPath(path) and validPath(requested) and std.mem.eql(u8, path, requested);
 }
 
 pub fn response(allocator: std.mem.Allocator, request: Request, scope: Scope, credential: Credential, now: i64) ![]u8 {
@@ -191,12 +186,16 @@ fn independentSuffix(suffix: []const u8) bool {
     return true;
 }
 
-test "credential parsing scopes paths and never exposes host credential to a subdomain" {
+test "credential parsing requires the exact repository host and path" {
     const request = try parse("protocol=https\nhost=github.com\npath=lab/project.git\nusername=scientist\n\n");
-    try std.testing.expect(matches(.{ .host = "github.com", .path = "lab", .username = "scientist" }, request));
-    try std.testing.expect(!matches(.{ .host = "evil.github.com" }, request));
-    try std.testing.expect(!matches(.{ .host = "github.com", .path = "labs" }, request));
-    try std.testing.expect(!matches(.{ .host = "github.com", .path = "lab" }, .{ .protocol = "https", .host = "github.com" }));
+    try std.testing.expect(matches(.{ .host = "github.com", .path = "lab/project.git", .username = "scientist" }, request));
+    try std.testing.expect(matches(.{ .host = "GitHub.com", .path = "lab/project.git", .username = "scientist" }, request));
+    try std.testing.expect(!matches(.{ .host = "evil.github.com", .path = "lab/project.git" }, request));
+    try std.testing.expect(!matches(.{ .host = "github.com:443", .path = "lab/project.git" }, request));
+    try std.testing.expect(!matches(.{ .host = "github.com", .path = "lab" }, request));
+    try std.testing.expect(!matches(.{ .host = "github.com", .path = "lab/project.git/nested" }, request));
+    try std.testing.expect(!matches(.{ .host = "github.com", .path = "lab/project.git" }, .{ .protocol = "https", .host = "github.com" }));
+    try std.testing.expect(!matches(.{ .host = "github.com" }, request));
     try std.testing.expectError(error.DuplicateAttribute, parse("protocol=https\nhost=github.com\nhost=evil.invalid\n"));
     try std.testing.expectError(error.UnsupportedProtocol, parse("protocol=http\nhost=github.com\n"));
     try std.testing.expectError(error.InvalidPath, parse("protocol=https\nhost=github.com\npath=lab/%2e%2e/other.git\n"));
@@ -205,31 +204,50 @@ test "credential parsing scopes paths and never exposes host credential to a sub
     try std.testing.expectError(error.InvalidPath, parse("protocol=https\nhost=github.com\npath=lab/%2\n"));
 }
 
-test "Git response contains only materialized credentials and rejects injected fields" {
+test "Git response rejects stale credentials and repository or identity mismatches" {
     const allocator = std.testing.allocator;
-    const request = try parse("protocol=https\nhost=github.com\npath=lab/repo.git\n\n");
-    const output = try response(allocator, request, .{ .host = "github.com", .path = "lab" }, .{ .username = "oauth2", .password = "fixture", .expires_at = 100 }, 50);
+    const request = try parse("protocol=https\nhost=github.com\npath=lab/repo.git\nusername=oauth2\n\n");
+    const scope: Scope = .{ .host = "github.com", .path = "lab/repo.git", .username = "oauth2" };
+    const credential: Credential = .{ .username = "oauth2", .password = "fixture", .expires_at = 100 };
+    const output = try response(allocator, request, scope, credential, 50);
     defer allocator.free(output);
     try std.testing.expectEqualStrings("username=oauth2\npassword=fixture\npassword_expiry_utc=100\n\n", output);
-    try std.testing.expectError(error.InvalidCredential, response(allocator, request, .{ .host = "github.com" }, .{ .username = "oauth2", .password = "secret\nquit=true" }, 50));
-    try std.testing.expectError(error.Expired, response(allocator, request, .{ .host = "github.com" }, .{ .username = "oauth2", .password = "fixture", .expires_at = 50 }, 50));
-    try std.testing.expectError(error.ScopeMismatch, response(allocator, request, .{ .host = "github.com", .username = "alice" }, .{ .username = "bob", .password = "fixture" }, 50));
+    try std.testing.expectError(error.Expired, response(allocator, request, scope, credential, 100));
+    try std.testing.expectError(error.ScopeMismatch, response(allocator, request, .{ .host = "github.com", .path = "lab/other.git", .username = "oauth2" }, credential, 50));
+    try std.testing.expectError(error.ScopeMismatch, response(allocator, request, .{ .host = "github.com", .path = "lab/repo.git", .username = "alice" }, credential, 50));
+    try std.testing.expectError(error.ScopeMismatch, response(allocator, request, scope, .{ .username = "bob", .password = "fixture" }, 50));
+    try std.testing.expectError(error.InvalidCredential, response(allocator, request, scope, .{ .username = "oauth2", .password = "secret\nquit=true" }, 50));
 }
 
-test "install and remove preserve existing helpers and later unrelated changes" {
+test "ordinary removal restores original config and preserves later unrelated changes" {
     const allocator = std.testing.allocator;
-    const original = "[credential]\n helper = osxkeychain\n useHttpPath = true\n";
+    const original = "[credential]\n helper = osxkeychain\n useHttpPath = false\n";
     const installed = try installConfig(allocator, original, "omux");
     defer allocator.free(installed);
+    const ordinary = try removeConfig(allocator, installed, installed, original);
+    defer allocator.free(ordinary);
+    try std.testing.expectEqualStrings(original, ordinary);
     const current = try std.mem.concat(allocator, u8, &.{ installed, "[user]\n name = Researcher\n" });
     defer allocator.free(current);
     const removed = try removeConfig(allocator, current, installed, original);
     defer allocator.free(removed);
     const expected = original ++ "[user]\n name = Researcher\n";
     try std.testing.expectEqualStrings(expected, removed);
+    const empty = try installConfig(allocator, "", "omux");
+    defer allocator.free(empty);
+    const removed_empty = try removeConfig(allocator, empty, empty, "");
+    defer allocator.free(removed_empty);
+    try std.testing.expectEqualStrings("", removed_empty);
+}
+
+test "credential operation parsing and counters remain explicit" {
     var counters: Counters = .{};
+    counters.record(operation("store"));
     counters.record(operation("erase"));
     counters.record(operation("get"));
+    counters.record(operation("unsupported-operation"));
+    try std.testing.expectEqual(@as(u64, 1), counters.stores);
     try std.testing.expectEqual(@as(u64, 1), counters.erases);
     try std.testing.expectEqual(@as(u64, 1), counters.gets);
+    try std.testing.expectEqual(@as(u64, 1), counters.unsupported);
 }
