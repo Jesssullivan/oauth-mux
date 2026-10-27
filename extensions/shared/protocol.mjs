@@ -22,7 +22,7 @@ function fields(value, allowed, required = []) {
   if (!record(value) || Object.keys(value).some(key => !allowed.includes(key)) || required.some(key => !Object.hasOwn(value, key))) fail("invalid_fields");
 }
 function string(value, max = 4096) { if (typeof value !== "string" || value.length > max || value.includes("\0")) fail("invalid_string"); }
-function secret(value) { string(value, MAX_SECRET_BYTES); if (new TextEncoder().encode(value).length > MAX_SECRET_BYTES) fail("invalid_string"); }
+function secret(value) { string(value, MAX_SECRET_BYTES); if (!value.length || new TextEncoder().encode(value).length > MAX_SECRET_BYTES) fail("invalid_string"); }
 function id(value, max = 128) { if (typeof value !== "string" || value.length > max || !TEXT_ID.test(value)) fail("invalid_id"); }
 function seconds(value) { if (!Number.isSafeInteger(value) || value < 0) fail("invalid_time"); }
 function number(value) { if (typeof value !== "number" || !Number.isFinite(value) || value < 0) fail("invalid_number"); }
@@ -57,14 +57,14 @@ function validateCookie(cookie, adapter) {
   if (!/^[\x21\x23-\x2B\x2D-\x3A\x3C-\x5B\x5D-\x7E]+$/.test(cookie.value)) fail("invalid_cookie_value");
   for (const key of ["secure", "httpOnly", "hostOnly", "session"]) boolean(cookie[key]);
   if (!SAME_SITES.has(cookie.sameSite) || !cookie.secure || !cookie.storeId) fail("invalid_cookie");
-  if (!adapter.cookies.some(rule => rule.name === cookie.name && rule.domain === cookie.domain && rule.path === cookie.path)) fail("undeclared_cookie");
+  if (!adapter.cookies.some(rule => rule.name === cookie.name && rule.domain === cookie.domain && rule.path === cookie.path && rule.hostOnly === cookie.hostOnly)) fail("undeclared_cookie");
   optional(cookie, "expirationDate", number);
   if (cookie.session === Object.hasOwn(cookie, "expirationDate")) fail("invalid_cookie_expiry");
-  optional(cookie, "firstPartyDomain", value => {
-    string(value, 256);
-    if (value !== "" && value !== new URL(adapter.origin).hostname) fail("wrong_cookie_partition");
-  });
-  if (Object.hasOwn(cookie, "partitionKey")) {
+  optional(cookie, "firstPartyDomain", value => string(value, 256));
+  if ((cookie.firstPartyDomain ?? "") !== adapter.browserContext.firefoxFirstPartyDomain) fail("wrong_cookie_partition");
+  if (adapter.browserContext.partition === "unpartitioned" && Object.hasOwn(cookie, "partitionKey")) fail("wrong_cookie_partition");
+  if (adapter.browserContext.partition === "origin") {
+    if (!Object.hasOwn(cookie, "partitionKey")) fail("wrong_cookie_partition");
     fields(cookie.partitionKey, ["topLevelSite", "hasCrossSiteAncestor"], ["topLevelSite"]);
     if (exactOrigin(cookie.partitionKey.topLevelSite) !== adapter.origin) fail("wrong_cookie_partition");
     optional(cookie.partitionKey, "hasCrossSiteAncestor", boolean);
@@ -72,10 +72,10 @@ function validateCookie(cookie, adapter) {
 }
 
 export function validateCapsule(capsule, adapter) {
-  fields(capsule, ["kind", "purpose", "renewalAuthority", "browserBound", "capturedAt", "expiresAt", "cookies", "storage"],
-    ["kind", "purpose", "renewalAuthority", "browserBound", "capturedAt", "cookies", "storage"]);
+  fields(capsule, ["kind", "purpose", "audience", "renewalAuthority", "browserBound", "capturedAt", "expiresAt", "cookies", "storage"],
+    ["kind", "purpose", "audience", "renewalAuthority", "browserBound", "capturedAt", "cookies", "storage"]);
   if (adapter.grantExport !== "enabled") fail("grant_export_unproven");
-  if (capsule.kind !== "browser_session" || capsule.purpose !== "identity_observation" || capsule.renewalAuthority !== "external") fail("invalid_grant_authority");
+  if (capsule.kind !== "browser_session" || capsule.purpose !== adapter.purpose || capsule.audience !== adapter.audience || capsule.renewalAuthority !== adapter.renewalAuthority) fail("invalid_grant_authority");
   boolean(capsule.browserBound);
   if (capsule.browserBound !== adapter.browserBound) fail("invalid_grant_authority");
   seconds(capsule.capturedAt);

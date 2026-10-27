@@ -35,12 +35,19 @@ pub const StorageEntry = struct {
     value: []const u8,
 };
 
+pub const Purpose = enum { identity_observation };
+pub const Partition = enum { unpartitioned, origin };
+
 pub const Manifest = struct {
     host: []const u8,
+    audience: []const u8,
     allowed_cookie_names: []const []const u8,
     allowed_cookie_paths: []const []const u8,
     allowed_storage_keys: []const []const u8 = &.{},
+    purpose: Purpose = .identity_observation,
     exportability: enum { reusable, browser_required } = .browser_required,
+    partition: Partition = .unpartitioned,
+    firefox_first_party_domain: []const u8 = "",
 };
 
 pub const Context = struct {
@@ -64,8 +71,8 @@ pub const Limits = struct {
     pub const header_bytes = 16 * 1024;
 };
 
-/// Header and origin/lease provenance travel together to the network owner.
-/// Metadata is borrowed from Context; bytes are owned by the caller.
+/// Header, purpose/audience, context and lease provenance stay together.
+/// Manifest/Context metadata is borrowed; bytes are owned by the caller.
 pub const ScopedHeader = struct {
     bytes: []u8,
     host: []const u8,
@@ -73,6 +80,8 @@ pub const ScopedHeader = struct {
     store_id: []const u8,
     partition_key: ?PartitionKey,
     first_party_domain: ?[]const u8,
+    purpose: Purpose,
+    audience: []const u8,
     custody_until_unix: i64,
     provider_expires_unix: ?i64,
 
@@ -90,18 +99,23 @@ pub fn buildScopedCookieHeader(allocator: std.mem.Allocator, manifest: Manifest,
         if (!pathMatches(context.request_path, cookie.path)) continue;
         if (cookie.expires_unix) |expiry| provider_expires = if (provider_expires) |prior| @min(prior, expiry) else expiry;
     }
-    return .{ .bytes = bytes, .host = context.host, .request_path = context.request_path, .store_id = context.store_id, .partition_key = context.partition_key, .first_party_domain = context.first_party_domain, .custody_until_unix = context.custody_until_unix, .provider_expires_unix = provider_expires };
+    return .{ .bytes = bytes, .host = context.host, .request_path = context.request_path, .store_id = context.store_id, .partition_key = context.partition_key, .first_party_domain = context.first_party_domain, .purpose = manifest.purpose, .audience = manifest.audience, .custody_until_unix = context.custody_until_unix, .provider_expires_unix = provider_expires };
 }
 
 pub fn validateImport(manifest: Manifest, context: Context, cookies: []const Cookie, storage: []const StorageEntry) !void {
     if (manifest.exportability == .browser_required) return error.BrowserRequired;
-    if (!validHost(manifest.host) or !std.mem.eql(u8, context.host, manifest.host)) return error.UndeclaredOrigin;
+    if (!validHost(manifest.host) or !originMatches(manifest.audience, manifest.host) or !std.mem.eql(u8, context.host, manifest.host)) return error.UndeclaredOrigin;
     if (!context.secure or !validPath(context.request_path)) return error.InvalidContext;
     if (!validStoreId(context.store_id)) return error.InvalidContext;
-    if (context.first_party_domain) |domain| if (!validFirstPartyDomain(domain)) return error.InvalidContext;
+    if ((context.first_party_domain orelse "").len != 0 and !validFirstPartyDomain(context.first_party_domain.?)) return error.InvalidContext;
+    if (!std.mem.eql(u8, context.first_party_domain orelse "", manifest.firefox_first_party_domain)) return error.SourceScopeMismatch;
     if (context.custody_until_unix <= context.now_unix) return error.CustodyExpired;
     if (cookies.len > Limits.cookies or storage.len > Limits.storage_entries) return error.CapsuleTooLarge;
-    if (context.partition_key) |key| try validatePartition(key);
+    if ((manifest.partition == .origin) != (context.partition_key != null)) return error.SourceScopeMismatch;
+    if (context.partition_key) |key| {
+        try validatePartition(key);
+        if (!std.mem.eql(u8, key.top_level_site, manifest.audience)) return error.SourceScopeMismatch;
+    }
     var total: usize = 0;
     for (cookies, 0..) |cookie, index| {
         if (!listed(manifest.allowed_cookie_names, cookie.name) or !listed(manifest.allowed_cookie_paths, cookie.path)) return error.UndeclaredCookie;
@@ -238,7 +252,7 @@ fn optionalEqual(a: ?[]const u8, b: ?[]const u8) bool {
 }
 
 test "browser imports retain scope, lease and path semantics" {
-    const manifest: Manifest = .{ .host = "fixture.invalid", .allowed_cookie_names = &.{ "session", "detail" }, .allowed_cookie_paths = &.{ "/", "/api" }, .exportability = .reusable };
+    const manifest: Manifest = .{ .host = "fixture.invalid", .audience = "https://fixture.invalid", .allowed_cookie_names = &.{ "session", "detail" }, .allowed_cookie_paths = &.{ "/", "/api" }, .exportability = .reusable };
     const context: Context = .{ .host = "fixture.invalid", .request_path = "/api/profile", .store_id = "store-1", .now_unix = 100, .custody_until_unix = 200 };
     var cookies = [_]Cookie{
         .{ .name = "session", .value = "opaque1", .domain = "fixture.invalid", .path = "/", .host_only = true, .secure = true, .http_only = true, .store_id = "store-1", .expires_unix = 150 },
@@ -260,7 +274,7 @@ test "browser imports retain scope, lease and path semantics" {
 }
 
 test "partition or undeclared scope cannot flatten into portable authority" {
-    const manifest: Manifest = .{ .host = "fixture.invalid", .allowed_cookie_names = &.{"session"}, .allowed_cookie_paths = &.{"/"}, .exportability = .reusable };
+    const manifest: Manifest = .{ .host = "fixture.invalid", .audience = "https://fixture.invalid", .allowed_cookie_names = &.{"session"}, .allowed_cookie_paths = &.{"/"}, .exportability = .reusable };
     const context: Context = .{ .host = "fixture.invalid", .request_path = "/", .store_id = "store-1", .now_unix = 1, .custody_until_unix = 100 };
     var cookie: Cookie = .{ .name = "session", .value = "opaque", .domain = "fixture.invalid", .path = "/", .host_only = true, .secure = true, .http_only = true, .store_id = "store-1", .partition_key = .{ .top_level_site = "https://other.invalid" } };
     try std.testing.expectError(error.SourceScopeMismatch, validateImport(manifest, context, &.{cookie}, &.{}));
@@ -279,11 +293,26 @@ test "partition or undeclared scope cannot flatten into portable authority" {
 }
 
 test "browser context identifiers cannot carry path or diagnostic injection" {
-    const manifest: Manifest = .{ .host = "fixture.invalid", .allowed_cookie_names = &.{"session"}, .allowed_cookie_paths = &.{"/"}, .exportability = .reusable };
+    const manifest: Manifest = .{ .host = "fixture.invalid", .audience = "https://fixture.invalid", .allowed_cookie_names = &.{"session"}, .allowed_cookie_paths = &.{"/"}, .exportability = .reusable };
     var context: Context = .{ .host = "fixture.invalid", .request_path = "/", .store_id = "../store", .now_unix = 1, .custody_until_unix = 100 };
     try std.testing.expectError(error.InvalidContext, validateImport(manifest, context, &.{}, &.{}));
     context.store_id = "store\nforged";
     try std.testing.expectError(error.InvalidContext, validateImport(manifest, context, &.{}, &.{}));
     context.store_id = "firefox-container-1";
     try validateImport(manifest, context, &.{}, &.{});
+}
+
+test "materialization requires the declared audience and exact partition context" {
+    var manifest: Manifest = .{ .host = "fixture.invalid", .audience = "https://fixture.invalid", .allowed_cookie_names = &.{"session"}, .allowed_cookie_paths = &.{"/"}, .exportability = .reusable, .partition = .origin, .firefox_first_party_domain = "fixture.invalid" };
+    var context: Context = .{ .host = "fixture.invalid", .request_path = "/", .store_id = "store-1", .partition_key = .{ .top_level_site = "https://fixture.invalid", .has_cross_site_ancestor = false }, .first_party_domain = "fixture.invalid", .now_unix = 1, .custody_until_unix = 100 };
+    const cookie: Cookie = .{ .name = "session", .value = "opaque", .domain = "fixture.invalid", .path = "/", .host_only = true, .secure = true, .http_only = true, .store_id = "store-1", .partition_key = context.partition_key, .first_party_domain = "fixture.invalid" };
+    try validateImport(manifest, context, &.{cookie}, &.{});
+    context.partition_key.?.top_level_site = "https://other.invalid";
+    try std.testing.expectError(error.SourceScopeMismatch, validateImport(manifest, context, &.{cookie}, &.{}));
+    context.partition_key.?.top_level_site = "https://fixture.invalid";
+    context.first_party_domain = "";
+    try std.testing.expectError(error.SourceScopeMismatch, validateImport(manifest, context, &.{cookie}, &.{}));
+    context.first_party_domain = "fixture.invalid";
+    manifest.audience = "https://other.invalid";
+    try std.testing.expectError(error.UndeclaredOrigin, validateImport(manifest, context, &.{cookie}, &.{}));
 }

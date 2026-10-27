@@ -7,11 +7,12 @@ import { AcquisitionError, makeEnvelope, validateEnvelope, validateCapsule, vali
 import { acquireGrant, projectCookieChange } from "./acquisition.mjs";
 import { BrowserService, publicError } from "./service.mjs";
 import { sendNativeRequest } from "./native.mjs";
+import "./browser-contract.fixture.test.mjs";
 
 const adapter = getAdapter("fixture", { allowFixture: true });
 const fakeValue = "synthetic-test-value";
 const cookie = (overrides = {}) => ({ name: "omux_fixture_session", value: fakeValue, domain: "fixture.invalid", path: "/", secure: true, httpOnly: true, hostOnly: true, session: false, sameSite: "lax", storeId: "container-4", expirationDate: 1200.75, ...overrides });
-const capsule = (overrides = {}) => ({ kind: "browser_session", purpose: "identity_observation", renewalAuthority: "external", browserBound: false, capturedAt: 1000, expiresAt: 1200, cookies: [cookie()], storage: [], ...overrides });
+const capsule = (overrides = {}) => ({ kind: "browser_session", purpose: "identity_observation", audience: adapter.audience, renewalAuthority: "external", browserBound: false, capturedAt: 1000, expiresAt: 1200, cookies: [cookie()], storage: [], ...overrides });
 const envelope = (method, extra = {}, overrides = {}) => ({ version: 1, id: "request-1", method, params: { sourceId: "source-1", adapter: "fixture", origin: adapter.origin, provenance: { browser: "firefox", extensionId: "browser-sources@omux.xoxd.ai", channel: "release" }, ...extra }, ...overrides });
 const fixtureOptions = { allowFixture: true };
 const fails = (code) => error => error instanceof AcquisitionError && error.code === code;
@@ -98,7 +99,7 @@ test("protocol rejects general control methods, arbitrary origins and extra fiel
 
 test("grant authority stays external and purpose-limited, with bounded provider validity", () => {
   assert.equal(validateCapsule(capsule(), adapter).expiresAt, 1200);
-  for (const value of [capsule({ purpose: "terminal_api" }), capsule({ renewalAuthority: "omux" }), capsule({ browserBound: true })]) assert.throws(() => validateCapsule(value, adapter), fails("invalid_grant_authority"));
+  for (const value of [capsule({ purpose: "terminal_api" }), capsule({ audience: "https://other.invalid" }), capsule({ renewalAuthority: "omux" }), capsule({ browserBound: true })]) assert.throws(() => validateCapsule(value, adapter), fails("invalid_grant_authority"));
   assert.throws(() => validateCapsule(capsule({ expiresAt: 1201 }), adapter), fails("invalid_grant_expiry"));
   assert.throws(() => validateCapsule(capsule({ expiresAt: 1000 }), adapter), fails("expired_grant"));
   assert.throws(() => validateCapsule(capsule({ capturedAt: 0.5 }), adapter), fails("invalid_time"));
@@ -108,20 +109,24 @@ test("grant authority stays external and purpose-limited, with bounded provider 
 });
 
 test("cookies and storage retain declared scope and reject source mixing", () => {
+  const partitionedAdapter = { ...adapter, browserContext: { partition: "origin", firefoxFirstPartyDomain: "fixture.invalid" } };
   const partitioned = cookie({ partitionKey: { topLevelSite: adapter.origin, hasCrossSiteAncestor: false }, firstPartyDomain: "fixture.invalid" });
-  assert.deepEqual(validateCapsule(capsule({ cookies: [partitioned] }), adapter).cookies[0], partitioned);
+  assert.throws(() => validateCapsule(capsule({ cookies: [partitioned] }), adapter), fails("wrong_cookie_partition"));
+  assert.deepEqual(validateCapsule(capsule({ cookies: [partitioned] }), partitionedAdapter).cookies[0], partitioned);
+  assert.throws(() => validateCapsule(capsule({ cookies: [cookie()] }), partitionedAdapter), fails("wrong_cookie_partition"));
   assert.throws(() => validateCapsule(capsule({ cookies: [cookie({ storeId: "a" }), cookie({ storeId: "b" })] }), adapter), fails("mixed_cookie_stores"));
   assert.throws(() => validateCapsule(capsule({ cookies: [cookie(), cookie()] }), adapter), fails("duplicate_cookie"));
-  assert.throws(() => validateCapsule(capsule({ cookies: [partitioned, cookie({ partitionKey: { hasCrossSiteAncestor: false, topLevelSite: adapter.origin }, firstPartyDomain: "fixture.invalid" })] }), adapter), fails("duplicate_cookie"));
-  assert.throws(() => validateCapsule(capsule({ cookies: [cookie({ partitionKey: { topLevelSite: "https://other.invalid" } })] }), adapter), fails("wrong_cookie_partition"));
+  assert.throws(() => validateCapsule(capsule({ cookies: [partitioned, cookie({ partitionKey: { hasCrossSiteAncestor: false, topLevelSite: adapter.origin }, firstPartyDomain: "fixture.invalid" })] }), partitionedAdapter), fails("duplicate_cookie"));
+  assert.throws(() => validateCapsule(capsule({ cookies: [cookie({ partitionKey: { topLevelSite: "https://other.invalid" }, firstPartyDomain: "fixture.invalid" })] }), partitionedAdapter), fails("wrong_cookie_partition"));
   assert.throws(() => validateCapsule(capsule({ cookies: [cookie({ firstPartyDomain: "other.invalid" })] }), adapter), fails("wrong_cookie_partition"));
+  assert.throws(() => validateCapsule(capsule({ cookies: [cookie({ hostOnly: false })] }), adapter), fails("undeclared_cookie"));
   assert.throws(() => validateCapsule(capsule({ cookies: [cookie({ path: "/private" })] }), adapter), fails("undeclared_cookie"));
   assert.throws(() => validateCapsule(capsule({ cookies: [cookie({ secure: false })] }), adapter), fails("invalid_cookie"));
   assert.throws(() => validateCapsule(capsule({ cookies: [cookie({ value: "unexpected;cookie" })] }), adapter), fails("invalid_cookie_value"));
   assert.throws(() => validateCapsule(capsule({ cookies: [cookie({ value: "unexpected cookie" })] }), adapter), fails("invalid_cookie_value"));
   assert.throws(() => validateCapsule(capsule({ cookies: [cookie({ value: "" })] }), adapter), fails("invalid_cookie_value"));
   for (const value of ['unexpected,cookie', 'unexpected"cookie', 'unexpected\\cookie']) assert.throws(() => validateCapsule(capsule({ cookies: [cookie({ value })] }), adapter), fails("invalid_cookie_value"));
-  assert.throws(() => validateCapsule(capsule({ cookies: [cookie(), partitioned] }), adapter), fails("mixed_cookie_partitions"));
+  assert.throws(() => validateCapsule(capsule({ cookies: [partitioned, partitioned] }), partitionedAdapter), fails("duplicate_cookie"));
   assert.throws(() => validateCapsule(capsule({ storage: [{ origin: adapter.origin, key: "all-local-storage", value: fakeValue }] }), adapter), fails("undeclared_storage"));
   assert.throws(() => validateCapsule(capsule({ storage: [{ origin: "https://other.invalid", key: "omux_fixture_state", value: fakeValue }] }), adapter), fails("undeclared_storage"));
 });
