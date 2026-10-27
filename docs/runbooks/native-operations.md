@@ -28,7 +28,22 @@ nix develop --command bazelisk run //:omux -- rpc reliability.export -
 For the stdin RPC reads above, supply an empty JSON object (`{}`) on stdin.
 Reliability export is bounded in-memory local measurement: restart clears its
 history, and missing scheduled coverage remains visible. It does not prove an
-achieved SLA.
+achieved SLA. A nonempty diagnostic cell with any unobserved sample is
+`incomplete`; do not promote it to `observed` because its good/bad denominator
+has reached 100. Budget arithmetic over the recorded opportunities remains
+diagnostic and does not erase unobserved work.
+
+Artifact and SPA receipts retain claim custody separately from runtime health.
+The artifact receipt compares declared bytes and metadata without executing the
+payload. When a bundle and extension metadata are declared together, bundle
+`sourceRevision`/`sourceDirty` must exactly equal metadata `source.commit`/
+`source.dirty`; a missing revision or any mismatch refuses the combined receipt.
+Agreement establishes only internal source-provenance consistency. It does not
+verify Git state, bind compiled outputs to that source, authenticate an
+application, or prove native support. Preserve `source_provenance_verified=false`
+and `compiled_source_binding_proved=false` unless separate exact-source evidence
+establishes those claims. Exact SPA import/render/archive checks likewise create
+no runtime, reliability, signing or publication claim.
 
 Use the actual runtime state directory consistently; the CLI supports
 `--state-dir <absolute-path>`. Do not substitute installation ownership state

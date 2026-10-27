@@ -28,7 +28,11 @@ none establishes an observed availability baseline.
 Use current-and-previous-27 UTC-day windows, daily reviews and an incident ledger. Report good,
 bad, excluded and unobserved denominators, percentiles, sample counts and strata.
 Zero opportunities means unmeasured, never 100%. Fewer than 100 opportunities
-means provisional. Record host sleep and explicit operator shutdown separately;
+means provisional. Any unobserved sample makes a nonempty diagnostic cell
+`incomplete`, even when 100 or more good/bad opportunities remain for its local
+budget arithmetic; that arithmetic does not waive the gap or authorize an
+achievement claim. Scheduled-coverage and exact-provenance gates remain separate.
+Record host sleep and explicit operator shutdown separately;
 exclude them only from daemon availability while still reporting user impact.
 Daemon crashes, lockouts and queue exhaustion during intended operation count
 as failures. Provider outages and expired authorization are classified causes,

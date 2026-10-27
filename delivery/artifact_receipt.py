@@ -149,7 +149,7 @@ def exact_fields(value, fields):
         raise ValueError("unexpected metadata fields")
 
 
-def metadata_facts(data, extensions):
+def metadata_facts(data, extensions, bundles):
     value = strict_json(data)
     exact_fields(value, ("schema_version", "channel", "instance", "source", "artifact",
                          "extension", "native_host", "protocol_version", "capability_limits", "signing"))
@@ -200,6 +200,9 @@ def metadata_facts(data, extensions):
             or extension["id"] != observed["extension_id"] or extension["version"] != observed["version"]
             or artifact["filename"] != observed["filename"]):
         raise ValueError("metadata disagrees with declared extension")
+    source = {"sourceRevision": value["source"]["commit"], "sourceDirty": value["source"]["dirty"]}
+    if any(bundle["provenance"] != source for bundle in bundles):
+        raise ValueError("metadata source provenance disagrees with declared bundle")
     return {"raw_sha256": digest(data), "raw_bytes": len(data), "value": value,
             "source_provenance_verified": False}
 
@@ -229,7 +232,7 @@ def collect(bundles=(), extensions=(), metadata=()):
             elif kind == "extensions":
                 facts = extension_facts(data)
             else:
-                receipt["metadata"] = metadata_facts(data, receipt["extensions"])
+                receipt["metadata"] = metadata_facts(data, receipt["extensions"], receipt["bundles"])
                 continue
             name = Path(value).name
             if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,159}", name):

@@ -99,6 +99,21 @@ class ArtifactReceiptTest(unittest.TestCase):
         self.assertEqual(facts["metadata"]["value"], self.public)
         self.assertFalse(facts["metadata"]["source_provenance_verified"])
 
+    def test_bundle_and_metadata_require_exact_source_provenance_agreement(self):
+        path, _ = self.bundle()
+        facts = receipt.collect(bundles=[str(path)], extensions=[str(self.extension)],
+                                metadata=[str(self.metadata)])
+        self.assertFalse(facts["metadata"]["source_provenance_verified"])
+        self.assertFalse(facts["compiled_source_binding_proved"])
+        for commit, dirty in (("b" * 40, True), ("a" * 40, False)):
+            with self.subTest(commit=commit, dirty=dirty):
+                value = json.loads(json.dumps(self.public))
+                value["source"] = {"commit": commit, "dirty": dirty}
+                self.metadata.write_text(json.dumps(value))
+                with self.assertRaisesRegex(ValueError, "source provenance"):
+                    receipt.collect(bundles=[str(path)], extensions=[str(self.extension)],
+                                    metadata=[str(self.metadata)])
+
     def test_malformed_bundle_and_artifact_manifest_mismatch_are_refused(self):
         path, payload = self.bundle()
         for malformed in (b"not gzip", self.rewrite_bundle(payload, {"bin/omux": b"changed"})):

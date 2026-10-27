@@ -5,7 +5,7 @@ const std = @import("std");
 pub const Metric = enum { control_request, action, health_observation };
 pub const Operation = enum { health, metrics_export, snapshot, metadata_read, mutation, adapter, browser, unknown };
 pub const Outcome = enum { good, bad, excluded, unobserved };
-pub const MeasurementStatus = enum { unmeasured, provisional, observed };
+pub const MeasurementStatus = enum { unmeasured, provisional, incomplete, observed };
 /// Bounds describe only the timed opportunities, never untimed/excluded work.
 pub const Percentile = union(enum) {
     unmeasured,
@@ -58,7 +58,7 @@ pub const Cell = struct {
     }
     pub fn status(self: Cell) MeasurementStatus {
         const count = self.opportunities();
-        return if (count == 0) .unmeasured else if (count < 100) .provisional else .observed;
+        return if (count == 0) .unmeasured else if (self.unobserved != 0) .incomplete else if (count < 100) .provisional else .observed;
     }
     /// Budget units are millionths of one opportunity, never rounded successes.
     pub fn budget(self: Cell, target_millionths: u32) !Budget {
@@ -466,9 +466,15 @@ test "denominators budget and gaps remain independent" {
     try std.testing.expectEqual(@as(u128, 1_000_000), budget.allowed_microopportunities);
     try std.testing.expectEqual(@as(u128, 0), budget.remaining_microopportunities);
     try std.testing.expectEqual(@as(u64, 3), budget.unobserved);
+    try std.testing.expectEqual(MeasurementStatus.incomplete, budget.status);
     try std.testing.expectEqual(MeasurementStatus.unmeasured, @as(Cell, .{}).status());
+    try std.testing.expectEqual(MeasurementStatus.unmeasured, @as(Cell, .{ .unobserved = 1 }).status());
     cell = .{ .good = 99 };
     try std.testing.expectEqual(MeasurementStatus.provisional, cell.status());
+    cell.unobserved = 1;
+    try std.testing.expectEqual(MeasurementStatus.incomplete, cell.status());
+    cell = .{ .good = 100 };
+    try std.testing.expectEqual(MeasurementStatus.observed, cell.status());
     try std.testing.expectError(error.InvalidTarget, cell.budget(1000001));
 }
 test "rolling day retention restart and clock anomalies" {
