@@ -9,14 +9,21 @@
     "pr": 541,
     "base_head": "50e80a767c9e269e2beea39b8d0a004ab6d68ed6",
     "merged_main": "14ab72a5bd6ff7bfc2b1539a5cb672c159f62f5a",
-    "current_head": "3079f0bc0393cf1f6c3a47b3b5e8d195d4d90c25",
+    "current_head": "04b2bc7747814c7307cae6cd7a57b3b706ff0cbe",
     "original_checkout_untouched": true,
     "original_status_manifest": ".goal/omux-original-reset-status-2026-10-27.txt",
     "original_status_manifest_sha256": "2f66d20329efc6603a6f3e36a43e6bad1b5e228bd9a0bb3e69e48fd40c601ecc"
   },
+  "integrated_source": {
+    "git_exact_repository_scope": "2e7f002",
+    "evidence_reliability_custody": "c6ac037",
+    "codex_owned_history_fences": ["5ddb6cb", "0c87cd8"],
+    "build_yoga_graph_custody": ["d8dec19", "41505f9"],
+    "sprint_document_classification": "04b2bc7"
+  },
   "evidence_classes": ["source", "synthetic", "native", "installed", "live", "blocked", "unrun"],
   "gates": {
-    "current_source_baseline": "unrun",
+    "current_source_baseline": "11_of_12_passed_then_docs_passed_final_12_target_rerun_blocked_bazel_socket_closed_full_graph_unrun",
     "genuine_public_sdk": "unrun",
     "codex_60_method_native_package": "unrun",
     "codex_ordinary_accepted_history_resume": "unrun",
@@ -33,18 +40,18 @@
     "whole_tin_2057": "open"
   },
   "lanes": {
-    "L1": {"linear": ["TIN-5338", "TIN-2050"], "state": "planned"},
-    "L2": {"linear": ["TIN-3032", "TIN-5336", "TIN-2052", "TIN-5339"], "state": "planned"},
-    "L3": {"linear": ["TIN-5338", "TIN-5421", "TIN-1818"], "state": "planned"},
-    "L4": {"linear": ["TIN-2063", "TIN-5340", "TIN-2078", "TIN-2071", "TIN-2723", "TIN-5335", "TIN-2830", "TIN-5443"], "state": "planned"},
-    "L5": {"linear": ["TIN-2720"], "state": "planned"},
-    "L6": {"linear": ["TIN-5442"], "state": "planned"},
-    "L7": {"linear": ["TIN-1798", "TIN-2400", "TIN-1803", "TIN-2797"], "state": "planned"},
-    "L8": {"linear": ["TIN-2077", "TIN-1824"], "state": "planned"},
-    "L9": {"linear": ["TIN-5341"], "state": "planned"},
-    "L10": {"linear": ["TIN-2050", "TIN-2805", "TIN-2806"], "state": "planned"},
-    "L11": {"linear": ["TIN-2040", "TIN-5342", "TIN-734", "TIN-2462", "TIN-2796"], "state": "planned"},
-    "L12": {"linear": ["TIN-2057"], "state": "planned"}
+    "L1": {"linear": ["TIN-5338", "TIN-2050"], "state": "implementation_running"},
+    "L2": {"linear": ["TIN-3032", "TIN-5336", "TIN-2052", "TIN-5339"], "state": "review_repair_running"},
+    "L3": {"linear": ["TIN-5338", "TIN-5421", "TIN-1818"], "state": "integrated_focused_pass"},
+    "L4": {"linear": ["TIN-2063", "TIN-5340", "TIN-2078", "TIN-2071", "TIN-2723", "TIN-5335", "TIN-2830", "TIN-5443"], "state": "implementation_running"},
+    "L5": {"linear": ["TIN-2720"], "state": "security_repair_running"},
+    "L6": {"linear": ["TIN-5442"], "state": "review_repair_running"},
+    "L7": {"linear": ["TIN-1798", "TIN-2400", "TIN-1803", "TIN-2797"], "state": "implementation_running"},
+    "L8": {"linear": ["TIN-2077", "TIN-1824"], "state": "replay_authority_repair_running"},
+    "L9": {"linear": ["TIN-5341"], "state": "integrated_focused_pass"},
+    "L10": {"linear": ["TIN-2050", "TIN-2805", "TIN-2806"], "state": "integrated_focused_pass"},
+    "L11": {"linear": ["TIN-2040", "TIN-5342", "TIN-734", "TIN-2462", "TIN-2796"], "state": "integrated_focused_pass"},
+    "L12": {"linear": ["TIN-2057"], "state": "reviews_active"}
   },
   "rules": {
     "build_test_command": "nix develop --command bazelisk",
