@@ -4,6 +4,9 @@ The October 2 native account-lifecycle reset governs the experimental successor.
 Ratification records existing user decisions and reviewed implementation choices;
 it does not mean shipped, supported or proven live.
 
+The [October 27 native-continuity sprint](plans/omux-native-continuity-sprint-2026-10-27.md)
+is the current execution plan, with its [source-custody note](agent-notes/2026-10-27-native-continuity-sprint.md).
+It preserves the native reset and full acceptance scope without inheriting older proof.
 The [October 5 integrated delivery sprint](plans/omux-integrated-delivery-sprint-2026-10-05.md)
 preserves the original implementation sequence and full acceptance scope.
 The [October 11 product reality and work order](agent-notes/2026-10-11-product-reality-and-work-order.md)
