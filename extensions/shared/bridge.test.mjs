@@ -1150,7 +1150,7 @@ async function popupModel(run, sendMessage) {
       replaceChildren(...children) { this.children = children; this.value = ""; },
     };
   };
-  const fields = Object.fromEntries(["status", "adapter", "consent", "stored-context", "stored-context-label", "removal-note", "connection", "identity", "grant", "availability", "health", "custody", "bridge", "provider-access", "capability"].map(id => [id, element()]));
+  const fields = Object.fromEntries(["status", "adapter", "consent", "stored-context", "stored-context-label", "removal-note", "connection", "identity", "grant", "availability", "health", "custody", "bridge", "provider-access", "capability", "lifecycle"].map(id => [id, element()]));
   fields.adapter.value = "codex";
   const buttons = [element({ command: "connect" }), element({ command: "reconcile" }), element({ command: "disconnect" }), element({ command: "disconnect" }, true)];
   const calls = [];
@@ -1168,7 +1168,7 @@ async function popupModel(run, sendMessage) {
     for (const [key, previous] of globals) if (previous) Object.defineProperty(globalThis, key, previous); else delete globalThis[key];
   }
 }
-const popupStatus = (sources = []) => ({ ok: true, sources, connection: "select_source_context", identity: "unverified", grant: "unproven" });
+const popupStatus = (sources = []) => ({ ok: true, revision: 0, degraded: [], sources, connection: "select_source_context", identity: "unverified", grant: "unproven" });
 const popupHealth = { ok: true, protocolVersion: 1, status: "ready", capabilities: { source_connection: true, production_export: false }, provider_access: false };
 
 test("real popup makes saved removal explicit, clears consent and distinguishes unresolved Connect after reopening", async () => {
@@ -1193,6 +1193,14 @@ test("real popup makes saved removal explicit, clears consent and distinguishes 
     assert.equal(calls.some(command => command.command === "connect"), false);
     assert.deepEqual(permissionRequests, []);
   }, command => command.command === "health" ? popupHealth : command.command === "status" ? popupStatus([source]) : { ok: false, code: "connect_outcome_unknown" });
+});
+
+test("real popup projects durable degradation without exposing its storage code", async () => {
+  await popupModel(async ({ fields }) => {
+    assert.equal(fields.lifecycle.textContent, "Attention required");
+    assert.match(fields.status.textContent, /updates need attention/);
+    assert.equal(fields.status.textContent.includes("cookie_work_overflow"), false);
+  }, command => command.command === "health" ? popupHealth : { ...popupStatus(), revision: 4, degraded: ["cookie_work_overflow"] });
 });
 
 test("real popup fences delayed status and removal replies when provider selection changes", async () => {
@@ -1578,6 +1586,86 @@ test("recovery queries retain the eight-operation cap and durable continuation a
   assert.deepEqual(mock.messages.slice(8, 10).map(message => message.params.sourceId), [sources[8].sourceId, sources[9].sourceId]);
   assert.equal(mock.messages.every(message => message.method === "browser.connectOutcome"), true);
   assert.equal(mock.daemon.receipts.size, 0);
+});
+
+test("unknown Connect outcomes and degraded revisions survive restart with redacted status", async () => {
+  const mock = connectOutcomeMock();
+  mock.daemon.lose.add("browser.connect");
+  await assert.rejects(mock.service.command({ command: "connect", adapter: "codex" }), fails("native_host_unavailable"));
+  const source = mock.persisted.omuxSourceMetadataV1[0];
+  const pending = structuredClone(mock.persisted.omuxSourceRequestsV1[source.sourceId]);
+  await assert.rejects(mock.restart().reconcileSources(), fails("connect_outcome_unknown"));
+  assert.equal(mock.persisted.omuxSourceRequestsV1[source.sourceId].knownOutcome, "unknown");
+  const status = await mock.restart().command({ command: "status", adapter: "codex" });
+  assert.equal(status.sources[0].pendingOutcome, "unknown");
+  assert.equal(status.sources[0].pendingOperation, "connect");
+  assert.ok(status.revision > 0);
+  assert.ok(status.degraded.includes("reconciliation_failed"));
+  assert.equal(JSON.stringify(status).includes(pending.operationId), false);
+  assert.equal(JSON.stringify(status).includes(fakeValue), false);
+  assert.equal(mock.daemon.receipts.size, 0);
+});
+
+test("durable recovery cursor advances past unrecoverable no-send entries across restarts", async () => {
+  const mock = browserMock({ selectedAdapter: "codex" });
+  const sources = Array.from({ length: 12 }, (_, index) => ({ adapter: "codex", sourceId: `fair-source-${index}`, storeId: `fair-store-${index}` }));
+  mock.persisted.omuxSourceMetadataV1 = sources;
+  mock.persisted.omuxSourceStatesV1 = Object.fromEntries(sources.map((source, index) => [source.sourceId, index < 8 ? "completion_unknown" : "connected_schema_unproven"]));
+  mock.persisted.omuxSourceRequestsV1 = Object.fromEntries(sources.slice(0, 8).map((source, index) => [source.sourceId, { id: `unrecoverable-${index}`, method: "browser.connect" }]));
+  const restart = () => new BrowserService({ api: mock.api, browserKind: "firefox", randomId: (() => { let id = 0; return () => `fair-health-${++id}`; })(), monotonicNow: () => 0 });
+  await restart().reconcileSources();
+  assert.deepEqual(mock.messages.map(message => message.params.sourceId), sources.slice(8).map(source => source.sourceId));
+  assert.equal(mock.persisted.omuxConnectRecoveryCursorV1, sources[0].sourceId);
+  await restart().reconcileSources();
+  assert.equal(mock.messages.length, 8);
+  assert.deepEqual(mock.messages.slice(4).map(message => message.params.sourceId), sources.slice(8).map(source => source.sourceId));
+});
+
+test("cookie queue overflow is durably degraded while native work is stalled", async () => {
+  const mock = browserMock({ selectedAdapter: "codex" });
+  await mock.service.command({ command: "connect", adapter: "codex" });
+  let unblock;
+  const blocked = mock.service.serialized(() => new Promise(resolve => { unblock = resolve; }));
+  await Promise.resolve();
+  for (let index = 0; index < 64; index++) void mock.service.cookieScopeChanged({ adapter: "codex", storeId: `overflow-${index}`, removed: false });
+  await mock.service.cookieScopeChanged({ adapter: "codex", storeId: "overflow-dropped", removed: false });
+  assert.deepEqual(mock.persisted.omuxSourceLifecycleV1.degraded, ["cookie_work_overflow"]);
+  const restarted = new BrowserService({ api: mock.api, browserKind: "firefox", randomId: () => "unused" });
+  const status = await restarted.command({ command: "status", adapter: "codex" });
+  assert.deepEqual(status.degraded, ["cookie_work_overflow"]);
+  assert.ok(status.revision > 0);
+  assert.equal(JSON.stringify(mock.persisted).includes(fakeValue), false);
+  unblock();
+  await blocked;
+  await mock.service.queue;
+});
+
+test("background reconciles authorized sources even when retained cleanup fails", async () => {
+  const mock = browserMock({ selectedAdapter: "codex" });
+  const blocked = { adapter: "codex", sourceId: "cleanup-blocked", storeId: "cleanup-store" };
+  const healthy = { adapter: "codex", sourceId: "healthy-source", storeId: "healthy-store" };
+  mock.persisted.omuxSourceMetadataV1 = [blocked, healthy];
+  mock.persisted.omuxSourceStatesV1 = { [blocked.sourceId]: "pending_disconnect", [healthy.sourceId]: "connected_schema_unproven" };
+  mock.persisted.omuxSourceRequestsV1 = { [blocked.sourceId]: { id: "retained-disconnect", method: "browser.disconnect" } };
+  mock.api.runtime.getURL = path => `moz-extension://test-installation/${path}`;
+  mock.api.runtime.onMessage = event();
+  mock.api.permissions.onRemoved = event();
+  mock.api.permissions.onAdded = event();
+  mock.api.cookies.onChanged = event();
+  mock.api.action = { async setBadgeText() {} };
+  mock.api.runtime.connectNative = () => nativePort({ messages: mock.messages, mutationReply: message => ({ version: 1, id: message.id, result: { accepted: message.method !== "browser.disconnect" } }) });
+  const previous = Object.getOwnPropertyDescriptor(globalThis, "browser");
+  Object.defineProperty(globalThis, "browser", { configurable: true, value: mock.api });
+  try {
+    await import("./background.mjs?independent-reconciliation-test");
+    await new Promise(resolve => setImmediate(resolve));
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(mock.messages.map(message => [message.method, message.params.sourceId]), [["browser.disconnect", blocked.sourceId], ["browser.reconcile", healthy.sourceId]]);
+    assert.deepEqual(mock.persisted.omuxSourceLifecycleV1.degraded, ["cleanup_failed"]);
+  } finally {
+    if (previous) Object.defineProperty(globalThis, "browser", previous);
+    else delete globalThis.browser;
+  }
 });
 
 test("generated manifests grant no blanket sites, page scripts, browser debugging, or fixture origin", async () => {

@@ -9,6 +9,7 @@ const removalNote = document.querySelector("#removal-note");
 const buttons = [...document.querySelectorAll("button[data-command]")];
 let busy = false;
 let snapshotRevision = 0;
+let lastLifecycleRevision = -1;
 let selectionGeneration = 0;
 let storedSources = [];
 const messages = {
@@ -71,6 +72,7 @@ function renderUnavailable() {
   setField("connection", "unavailable", "Unavailable");
   setField("identity", "unavailable", "Not available");
   setField("grant", "unavailable", "Not available");
+  document.querySelector("#lifecycle").textContent = "Unknown";
 }
 async function refreshReadiness() {
   const revision = ++snapshotRevision;
@@ -85,13 +87,17 @@ async function refreshReadiness() {
     api.runtime.sendMessage({ command: "health" }),
   ]);
   if (revision !== snapshotRevision || generation !== selectionGeneration) return;
-  const context = contextResult.status === "fulfilled" ? contextResult.value : null;
-  if (context?.ok) {
+  let context = contextResult.status === "fulfilled" ? contextResult.value : null;
+  if (context?.ok && (!Number.isSafeInteger(context.revision) || context.revision < 0 || !Array.isArray(context.degraded) || context.degraded.some(code => typeof code !== "string"))) context = null;
+  const freshContext = context?.ok && context.revision >= lastLifecycleRevision;
+  if (freshContext) {
+    lastLifecycleRevision = context.revision;
     renderStoredSources(context.sources);
     setField("connection", context.connection, "Unknown");
     setField("identity", context.identity, "Not verified");
     setField("grant", context.grant, "Not available");
-  } else {
+    document.querySelector("#lifecycle").textContent = context.degraded.length ? "Attention required" : "Current";
+  } else if (!context?.ok) {
     renderStoredSources([]);
     renderUnavailable();
     if (!busy) status.textContent = messages[context?.code] ?? "Selected context status is unavailable. Check the Omux app.";
@@ -110,8 +116,9 @@ async function refreshReadiness() {
   }
   // Browser bridge capabilities never establish native application continuity.
   document.querySelector("#capability").textContent = "Not established";
-  if (!busy && context?.ok) status.textContent = health?.status === "repair_required"
+  if (!busy && freshContext) status.textContent = health?.status === "repair_required"
     ? "Omux secure storage needs attention. Open the Omux app to repair setup."
+    : context.degraded.length ? "Some browser source updates need attention. Refresh context or check the Omux app."
     : "Selected context status updated.";
 }
 
@@ -158,7 +165,7 @@ selector.addEventListener("change", () => {
 consent.addEventListener("change", updateButtons);
 storedContext.addEventListener("change", () => { selectionGeneration++; consent.checked = false; status.textContent = "Saved context selected. Its local state does not confirm Omux authority."; showRemovalNote(); updateButtons(); if (!busy) void refreshReadiness(); });
 api.storage.onChanged.addListener((changes, area) => {
-  if (!busy && area === "local" && (Object.hasOwn(changes, "omuxSourceMetadataV1") || Object.hasOwn(changes, "omuxSourceStatesV1") || Object.hasOwn(changes, "omuxSourceRequestsV1"))) void refreshReadiness();
+  if (!busy && area === "local" && (Object.hasOwn(changes, "omuxSourceMetadataV1") || Object.hasOwn(changes, "omuxSourceStatesV1") || Object.hasOwn(changes, "omuxSourceRequestsV1") || Object.hasOwn(changes, "omuxSourceLifecycleV1"))) void refreshReadiness();
 });
 updateButtons();
 void refreshReadiness();

@@ -8,6 +8,8 @@ const STATE_KEY = "omuxSourceStatesV1";
 const REQUEST_KEY = "omuxSourceRequestsV1";
 const CLEANUP_CURSOR_KEY = "omuxSourceCleanupCursorV1";
 const RECOVERY_CURSOR_KEY = "omuxConnectRecoveryCursorV1";
+const LIFECYCLE_KEY = "omuxSourceLifecycleV1";
+const DEGRADED = new Set(["cookie_work_overflow", "cleanup_failed", "cleanup_deferred", "reconciliation_failed", "reconciliation_deferred"]);
 const STATES = new Set(["pending_connection", "connected_schema_unproven", "grant_submitted", "completion_unknown", "pending_disconnect"]);
 const COMMANDS = new Set(["connect", "reconcile", "disconnect", "status"]);
 const REQUEST_ID = /^[A-Za-z0-9._:-]{1,64}$/;
@@ -18,7 +20,7 @@ function validPendingRequest(value) {
   if (keys === "id,method") return true;
   if (value.method === "browser.connect" && ["expectedRevision,id,method,operationId", "expectedRevision,id,knownOutcome,method,operationId"].includes(keys)) {
     try { authorityNumber(value.expectedRevision); } catch { return false; }
-    return typeof value.operationId === "string" && REQUEST_ID.test(value.operationId) && value.operationId !== value.id && (!Object.hasOwn(value, "knownOutcome") || ["committed", "stale"].includes(value.knownOutcome));
+    return typeof value.operationId === "string" && REQUEST_ID.test(value.operationId) && value.operationId !== value.id && (!Object.hasOwn(value, "knownOutcome") || ["unknown", "committed", "stale"].includes(value.knownOutcome));
   }
   if (value.method === "browser.disconnect" && keys === "expectedGeneration,expectedRevision,id,method,operationId,resolvedConnect") {
     const original = value.resolvedConnect;
@@ -49,6 +51,7 @@ export class BrowserService {
     this.nativeOptions = nativeOptions;
     this.inflight = new Set();
     this.queue = Promise.resolve();
+    this.lifecycleQueue = Promise.resolve();
     this.pendingCookieWork = new Map();
   }
 
@@ -57,6 +60,43 @@ export class BrowserService {
     // Preserve a usable queue after failure, while returning failure to caller.
     this.queue = result.then(() => {}, () => {});
     return result;
+  }
+
+  async lifecycle() {
+    const saved = (await this.api.storage.local.get(LIFECYCLE_KEY))[LIFECYCLE_KEY] ?? { revision: 0, degraded: [] };
+    if (!saved || typeof saved !== "object" || Array.isArray(saved) || Object.keys(saved).sort().join(",") !== "degraded,revision" || !Number.isSafeInteger(saved.revision) || saved.revision < 0 || !Array.isArray(saved.degraded) || saved.degraded.length > DEGRADED.size || saved.degraded.some(code => !DEGRADED.has(code)) || new Set(saved.degraded).size !== saved.degraded.length) throw new AcquisitionError("invalid_source_metadata");
+    return saved;
+  }
+
+  lifecycleSerialized(operation) {
+    const result = this.lifecycleQueue.then(operation);
+    this.lifecycleQueue = result.then(() => {}, () => {});
+    return result;
+  }
+
+  async writeUnlocked(values) {
+    const lifecycle = await this.lifecycle();
+    if (lifecycle.revision === Number.MAX_SAFE_INTEGER) throw new AcquisitionError("invalid_source_metadata");
+    const degraded = values[LIFECYCLE_KEY]?.degraded ?? lifecycle.degraded;
+    await this.api.storage.local.set({ ...values, [LIFECYCLE_KEY]: { revision: lifecycle.revision + 1, degraded } });
+  }
+
+  write(values) {
+    return this.lifecycleSerialized(() => this.writeUnlocked(values));
+  }
+
+  updateDegraded(add = [], remove = []) {
+    return this.lifecycleSerialized(async () => {
+      const lifecycle = await this.lifecycle();
+      const degraded = [...new Set([...lifecycle.degraded.filter(code => !remove.includes(code)), ...add])].sort();
+      if (degraded.some(code => !DEGRADED.has(code))) throw new AcquisitionError("invalid_source_metadata");
+      if (degraded.length !== lifecycle.degraded.length || degraded.some((code, index) => code !== lifecycle.degraded[index])) await this.writeUnlocked({ [LIFECYCLE_KEY]: { revision: lifecycle.revision, degraded } });
+    });
+  }
+
+  recordDegraded(code) {
+    if (!DEGRADED.has(code)) return Promise.reject(new AcquisitionError("invalid_source_metadata"));
+    return this.updateDegraded([code]);
   }
 
   async metadata() {
@@ -69,7 +109,7 @@ export class BrowserService {
     return entries;
   }
 
-  async saveMetadata(entries) { await this.api.storage.local.set({ [STORAGE_KEY]: entries }); }
+  async saveMetadata(entries) { await this.write({ [STORAGE_KEY]: entries }); }
 
   async states() {
     const saved = (await this.api.storage.local.get(STATE_KEY))[STATE_KEY] ?? {};
@@ -88,13 +128,14 @@ export class BrowserService {
     const states = await this.states();
     for (const id of Object.keys(states)) if (!entries.some(entry => entry.sourceId === id)) delete states[id];
     states[source.sourceId] = state;
-    await this.api.storage.local.set({ [STATE_KEY]: states });
+    await this.write({ [STATE_KEY]: states });
   }
 
   async status(adapterId) {
     const entries = await this.metadata();
     const states = await this.states();
     const requests = await this.requests();
+    const lifecycle = await this.lifecycle();
     const sources = entries.filter(source => !adapterId || source.adapter === adapterId);
     let connection = sources.length ? "select_source_context" : "disconnected";
     if (adapterId) {
@@ -115,7 +156,7 @@ export class BrowserService {
     }
     // UI readback exposes only categorical local state, never native response data.
     const pendingOperations = { "browser.connect": "connect", "browser.disconnect": "disconnect", "browser.reconcile": "reconcile", "browser.importGrant": "import" };
-    return { ok: true, connection, identity: "unverified", grant: "unproven", capability: "unproven", sources: sources.map(source => ({ ...source, status: states[source.sourceId] ?? "pending_connection", pendingOperation: pendingOperations[requests[source.sourceId]?.method] ?? null, pendingOutcome: requests[source.sourceId]?.knownOutcome ?? null })) };
+    return { ok: true, revision: lifecycle.revision, degraded: lifecycle.degraded, connection, identity: "unverified", grant: "unproven", capability: "unproven", sources: sources.map(source => ({ ...source, status: states[source.sourceId] ?? "pending_connection", pendingOperation: pendingOperations[requests[source.sourceId]?.method] ?? null, pendingOutcome: requests[source.sourceId]?.knownOutcome ?? null })) };
   }
 
   async health() { return { ok: true, ...await requestNativeHealth(this.api, this.browserKind, this.randomId(), this.nativeOptions) }; }
@@ -130,11 +171,11 @@ export class BrowserService {
     // Retain the exact removal descriptor throughout local retirement. Even a
     // partial/interrupted metadata/state write cannot fall back to a fresh,
     // unfenced Disconnect: only source metadata drives startup cleanup.
-    await this.api.storage.local.set({ [STORAGE_KEY]: entries.filter(entry => entry.sourceId !== source.sourceId), [STATE_KEY]: states });
+    await this.write({ [STORAGE_KEY]: entries.filter(entry => entry.sourceId !== source.sourceId), [STATE_KEY]: states });
     if ((await this.metadata()).some(entry => entry.sourceId === source.sourceId)) throw new AcquisitionError("uncertain_operation");
     const requests = await this.requests();
     delete requests[source.sourceId];
-    await this.api.storage.local.set({ [REQUEST_KEY]: requests });
+    await this.write({ [REQUEST_KEY]: requests });
   }
 
   async reconcileSource(source, adapter, method = "browser.reconcile") {
@@ -165,13 +206,13 @@ export class BrowserService {
   async recoverConnect(source, adapter, pending, forRemoval = false) {
     if (!pending?.operationId) throw new AcquisitionError("connect_outcome_unknown");
     const outcome = await this.connectOutcome(source, adapter, pending.operationId, pending.expectedRevision);
-    if (outcome.outcome !== "committed") throw new AcquisitionError("connect_outcome_unknown");
     if (!(await this.metadata()).some(entry => entry.sourceId === source.sourceId && entry.adapter === source.adapter && entry.storeId === source.storeId)) throw new AcquisitionError("source_not_connected");
     const requests = await this.requests();
     if (JSON.stringify(requests[source.sourceId]) !== JSON.stringify(pending)) throw new AcquisitionError("uncertain_operation");
-    const current = outcome.current_generation === outcome.connect_generation;
-    requests[source.sourceId] = { ...pending, knownOutcome: current ? "committed" : "stale" };
-    await this.api.storage.local.set({ [REQUEST_KEY]: requests });
+    const current = outcome.outcome === "committed" && outcome.current_generation === outcome.connect_generation;
+    requests[source.sourceId] = { ...pending, knownOutcome: outcome.outcome === "unknown" ? "unknown" : current ? "committed" : "stale" };
+    await this.write({ [REQUEST_KEY]: requests });
+    if (outcome.outcome === "unknown") throw new AcquisitionError("connect_outcome_unknown");
     if (!current || (!forRemoval && !outcome.authorized)) throw new AcquisitionError("source_authority_changed");
     if (forRemoval) return { id: pending.id, operationId: pending.operationId, expectedRevision: pending.expectedRevision, generation: outcome.connect_generation, removalRevision: outcome.current_revision };
     const states = await this.states();
@@ -182,7 +223,7 @@ export class BrowserService {
     delete requests[source.sourceId];
     states[source.sourceId] = "connected_schema_unproven";
     // One local write preserves recovered state across an interrupted popup.
-    await this.api.storage.local.set({ [REQUEST_KEY]: requests, [STATE_KEY]: states });
+    await this.write({ [REQUEST_KEY]: requests, [STATE_KEY]: states });
     return true;
   }
 
@@ -243,7 +284,7 @@ export class BrowserService {
     const envelope = makeEnvelope({ requestId, sourceId: source.sourceId, adapter, method, extra: { ...extra, ...connectIntent, ...removalIntent, ...generationFence, provenance: { browser: this.browserKind, extensionId: this.api.runtime.id } } }, { allowFixture: this.allowFixture });
     const superseded = supersedesImport ? { id: pending.id, method: pending.method } : pending?.superseded;
     requests[source.sourceId] = { id: requestId, method, ...connectIntent, ...removalIntent, ...(retainedConnect ? { ...generationFence, resolvedConnect: retainedConnect } : {}), ...(superseded ? { superseded } : {}) };
-    await this.api.storage.local.set({ [REQUEST_KEY]: requests });
+    await this.write({ [REQUEST_KEY]: requests });
     if (budget && this.monotonicNow() >= budget.deadline) throw new AcquisitionError("startup_budget_exhausted");
     if (budget) budget.items++;
     let response;
@@ -273,7 +314,7 @@ export class BrowserService {
     // has retired the corresponding metadata and observed its absence.
     if (method === "browser.disconnect") return;
     delete requests[source.sourceId];
-    await this.api.storage.local.set({ [REQUEST_KEY]: requests });
+    await this.write({ [REQUEST_KEY]: requests });
   }
 
   async context(adapter) {
@@ -413,12 +454,13 @@ export class BrowserService {
       const offset = Math.max(0, entries.findIndex(entry => entry.sourceId === cursor));
       const ordered = [...entries.slice(offset), ...entries.slice(0, offset)];
       let failure;
+      let visited = 0;
       for (const [index, entry] of ordered.entries()) {
         if (this.monotonicNow() >= this.activeBudget.deadline || this.activeBudget.items >= 8) break;
         // Persist only the next opaque source ID before work. A worker restart
         // must not strand later removals behind repeatedly failing contexts.
         // This hint confers no source, permission or mutation authority.
-        await this.api.storage.local.set({ [CLEANUP_CURSOR_KEY]: ordered[(index + 1) % ordered.length].sourceId });
+        await this.write({ [CLEANUP_CURSOR_KEY]: ordered[(index + 1) % ordered.length].sourceId });
         if (this.monotonicNow() >= this.activeBudget.deadline) break;
         const adapter = getAdapter(entry.adapter, { allowFixture: this.allowFixture });
         // A retained, validated Disconnect is removal intent even when an
@@ -426,8 +468,15 @@ export class BrowserService {
         if (states[entry.sourceId] === "pending_disconnect" || requests[entry.sourceId]?.method === "browser.disconnect" || !await this.api.permissions.contains({ permissions: ["cookies"], origins: [hostPermission(adapter)] })) {
           try { await this.disconnectSource(entry, adapter); } catch (error) { failure ??= error; }
         }
+        visited++;
       }
+      const cycleComplete = visited === ordered.length || (visited > 0 && ordered[visited - 1] === ordered[ordered.length - 1]);
+      const complete = visited === ordered.length && !failure;
+      await this.updateDegraded(cycleComplete ? [] : ["cleanup_deferred"], [...(cycleComplete ? ["cleanup_deferred"] : []), ...(complete ? ["cleanup_failed"] : [])]);
       if (failure) throw failure;
+      } catch (error) {
+        if (!(error instanceof AcquisitionError && error.code === "invalid_source_metadata")) try { await this.updateDegraded(["cleanup_failed"]); } catch {}
+        throw error;
       } finally { this.activeBudget = null; }
     });
   }
@@ -444,23 +493,31 @@ export class BrowserService {
       if (cursor !== undefined && (typeof cursor !== "string" || !/^[A-Za-z0-9._:-]{1,128}$/.test(cursor))) throw new AcquisitionError("invalid_source_metadata");
       const offset = entries.length ? (cursor === undefined ? this.reconcileCursor % entries.length : Math.max(0, entries.findIndex(entry => entry.sourceId === cursor))) : 0;
       const ordered = [...entries.slice(offset), ...entries.slice(0, offset)];
+      let visited = 0;
+      let incomplete = false;
       for (const source of ordered) {
         if (this.monotonicNow() >= this.activeBudget.deadline || this.activeBudget.items >= 8) break;
         this.reconcileCursor = entries.length ? (entries.indexOf(source) + 1) % entries.length : 0;
-        if (states[source.sourceId] === "pending_disconnect") continue;
+        await this.write({ [RECOVERY_CURSOR_KEY]: ordered[(ordered.indexOf(source) + 1) % ordered.length].sourceId });
+        visited++;
+        if (states[source.sourceId] === "pending_disconnect") { incomplete = true; continue; }
         const adapter = getAdapter(source.adapter, { allowFixture: this.allowFixture });
-        if (!await this.api.permissions.contains({ permissions: ["cookies"], origins: [hostPermission(adapter)] })) continue;
+        if (!await this.api.permissions.contains({ permissions: ["cookies"], origins: [hostPermission(adapter)] })) { incomplete = true; continue; }
         if (["completion_unknown", "pending_connection"].includes(states[source.sourceId])) {
-          if (requests[source.sourceId]?.method !== "browser.connect" || !requests[source.sourceId].operationId) continue;
-          await this.api.storage.local.set({ [RECOVERY_CURSOR_KEY]: ordered[(ordered.indexOf(source) + 1) % ordered.length].sourceId });
+          if (requests[source.sourceId]?.method !== "browser.connect" || !requests[source.sourceId].operationId) { incomplete = true; continue; }
           try { await this.recoverConnect(source, adapter, requests[source.sourceId]); } catch (error) { failure ??= error; }
           continue;
         }
-        await this.api.storage.local.set({ [RECOVERY_CURSOR_KEY]: ordered[(ordered.indexOf(source) + 1) % ordered.length].sourceId });
         try { await this.reconcileSource(source, adapter); } catch (error) { failure ??= error; }
       }
+      const cycleComplete = visited === ordered.length || (visited > 0 && ordered[visited - 1] === ordered[ordered.length - 1]);
+      const complete = visited === ordered.length && !failure && !incomplete;
+      await this.updateDegraded(cycleComplete ? [] : ["reconciliation_deferred"], [...(cycleComplete ? ["reconciliation_deferred"] : []), ...(complete ? ["reconciliation_failed", "cookie_work_overflow"] : [])]);
       if (failure) throw failure;
       return this.status();
+      } catch (error) {
+        if (!(error instanceof AcquisitionError && error.code === "invalid_source_metadata")) try { await this.updateDegraded(["reconciliation_failed"]); } catch {}
+        throw error;
       } finally { this.activeBudget = null; this.startupBudget = null; }
     });
   }
@@ -480,7 +537,7 @@ export class BrowserService {
     }
     // One queued scope per registered-context candidate, with a hard global cap.
     // No raw change event or credential is retained in the serialized queue.
-    if (this.pendingCookieWork.size >= 64) return Promise.resolve();
+    if (this.pendingCookieWork.size >= 64) return this.recordDegraded("cookie_work_overflow");
     const work = { scope, promise: null };
     this.pendingCookieWork.set(key, work);
     work.promise = this.serialized(async () => {
