@@ -32,7 +32,7 @@ def xml_success(raw):
 def selected(raw):
     value = proof.decode(raw)
     proof.need(set(value) == {"schema_version","kind","status","package"}
-        and value["schema_version"] == 1 and value["kind"] == proof.SELECTION_KIND
+        and type(value["schema_version"]) is int and value["schema_version"] == 1 and value["kind"] == proof.SELECTION_KIND
         and value["status"] == "qualified-history13-cli-package" and type(value["package"]) is dict)
     row = value["package"]
     proof.need(set(row) == {"root","files","producer"} and set(row["files"]) == OUTPUT_NAMES)

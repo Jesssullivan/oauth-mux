@@ -225,18 +225,21 @@ def required_tests(raws):
     old, catalog, history = (values[name] for name in CONTROL_PINS)
     need(set(old) == {"schema_version","kind","status","binary_target","coverage","default_build_target",
         "default_regression_target","expected","target"}
-        and old["schema_version"] == 1 and old["kind"] == "native-siwc-exact-model-names-v1"
+        and type(old["schema_version"]) is int and old["schema_version"] == 1 and old["kind"] == "native-siwc-exact-model-names-v1"
         and old["status"] == "DECLARED-UNRUN" and old["target"] == TARGETS[0]
         and old["default_regression_target"] == TARGETS[0])
     need(set(catalog) == {"V4_original_15_methods_preserved_unrun","app_server_unit_tests","core_unit_tests",
         "default_builds","native_targets","new_methods","no_mirrored_harness_or_filtered_compile","status","tui_unit_tests"}
         and catalog["V4_original_15_methods_preserved_unrun"] is True
         and catalog["new_methods"] == 20 and catalog["no_mirrored_harness_or_filtered_compile"] is True
-        and catalog["status"] == "ALL_UNRUN" and set(catalog["native_targets"]) == set(TARGETS))
+        and catalog["status"] == "ALL_UNRUN" and type(catalog["native_targets"]) is list
+        and len(catalog["native_targets"]) == len(TARGETS)
+        and all(type(target) is str for target in catalog["native_targets"])
+        and set(catalog["native_targets"]) == set(TARGETS))
     need(set(history) == {"app_server_unit_tests","core_unit_tests","ignored_child_fixture","kind","native_targets",
         "new_normal_methods","not_compiled_or_executed","preserve_existing_catalog_methods",
         "required_combined_named_methods","schema_version","state","unfiltered_default_targets"}
-        and history["schema_version"] == 1 and history["kind"] == "owned-history-v3-required-native-methods"
+        and type(history["schema_version"]) is int and history["schema_version"] == 1 and history["kind"] == "owned-history-v3-required-native-methods"
         and history["state"] == "ALL_UNRUN" and history["new_normal_methods"] == 25
         and history["not_compiled_or_executed"] is True and history["unfiltered_default_targets"] is True
         and history["native_targets"] == list(TARGETS)
@@ -254,7 +257,8 @@ def required_tests(raws):
 def validate_models(value, expected):
     need(value["kind"] == "omux-native-siwc-catalog-models-v1"
          and value["status"] == "executed-normal-native-unit-targets-catalog-test-only"
-         and value["targets"] == list(TARGETS)
+         and type(value["targets"]) is list and value["targets"] == list(TARGETS)
+         and len(set(value["targets"])) == len(TARGETS)
          and value["new_catalog_methods_passed"] == 20 and value["original_v4_methods_passed"] == 15
          and value["owned_history_methods_passed"] == 25
          and value["normal_unit_target_regressions_passed"] is True

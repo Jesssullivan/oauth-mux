@@ -33,8 +33,10 @@ def _implementation(ctx):
             and _sha(producer["sha256"]) and _sha(producer["graph_sha256"]) and len(producer["source_commit"]) == 40)
         outer_path = _path(ctx,producer["receipt"])
         epoch = str(outer_path.dirname)
-        _need(outer_path.basename == "receipt.json" and str(outer_path.dirname.dirname) in
-            ["/home/jess/.local/state/omux-execution-20261005","/srv/fast-local/jess/state/codex/omux-integrated-execution-20261005"])
+        identifier = outer_path.dirname.basename
+        _need(outer_path.basename == "receipt.json" and len(identifier) == 36
+            and [identifier[i] for i in [8,13,18,23]] == ["-","-","-","-"]
+            and all([c in "0123456789abcdef" for c in identifier.replace("-","").elems()]))
         prefix = epoch+"/output-base/execroot/_main/bazel-out/"
         suffix = "/testlogs/tools/codex_native_owned_history_cli_producer/test.outputs/native-owned-history-cli"
         _need(row["root"].startswith(prefix) and row["root"].endswith(suffix))

@@ -349,16 +349,105 @@ class AdmissionModels(unittest.TestCase):
         changed=copy.deepcopy(value)
         changed["package"]["root"]=changed["package"]["root"].replace("/declared-input/","/foreign-input/")
         with self.assertRaises(ValueError): reader.selected(proof.encoded(changed))
+        changed=copy.deepcopy(value); changed["schema_version"]=True
+        with self.assertRaises(ValueError): reader.selected(proof.encoded(changed))
+
+    def test_actual_runtime_declaration_generates_reader_aliases_for_generic_epoch(self):
+        import json
+        with tempfile.TemporaryDirectory() as temporary:
+            base=Path(temporary).resolve(); epoch=base/"declared"/"01234567-0123-0123-0123-0123456789ab"
+            selection=self.qualified_selection(str(epoch)); package=Path(selection["package"]["root"])
+            evidence=epoch/"test-evidence"; package.mkdir(parents=True); evidence.mkdir(parents=True)
+            bodies={}
+            def write(path,raw):
+                path.parent.mkdir(parents=True,exist_ok=True); path.write_bytes(raw); path.chmod(0o444); bodies[path]=raw
+            for name in reader.OUTPUT_NAMES:
+                raw=b"public-package-"+name.encode(); write(package/name,raw)
+                selection["package"]["files"][name]={"sha256":proof.sha(raw),"bytes":len(raw)}
+            outer={"profile":reader.PROFILE,"targets":reader.TARGETS,"exit":0,"workload_exit":0}
+            outer_raw=proof.encoded(outer); outer_path=epoch/"receipt.json"; write(outer_path,outer_raw)
+            selection["package"]["producer"]["sha256"]=proof.sha(outer_raw)
+            results=[]
+            for target in reader.TARGETS:
+                files=[]
+                for role in ("test.log","test.xml"):
+                    raw=proof.encoded({"target":target,"role":role}); filename=proof.sha((target+role).encode())+".evidence"
+                    write(evidence/filename,raw)
+                    files.append({"source":role,"state":"copied","file":filename,"sha256":proof.sha(raw)})
+                results.append({"target":target,"state":"observed","files":files})
+            write(epoch/"test-evidence.json",proof.encoded({"targets":reader.TARGETS,"results":results}))
+            selection_path=base/"runtime-selection.json"; selection_raw=proof.encoded(selection); write(selection_path,selection_raw)
+            class StarlarkString(str):
+                def elems(self): return tuple(self)
+                def replace(self,old,new,count=-1): return StarlarkString(super().replace(old,new,count))
+                def __getitem__(self,key):
+                    value=super().__getitem__(key)
+                    return StarlarkString(value) if isinstance(key,slice) else value
+            def convert(value):
+                if isinstance(value,str): return StarlarkString(value)
+                if type(value) is dict: return {key:convert(item) for key,item in value.items()}
+                if type(value) is list: return [convert(item) for item in value]
+                return value
+            def starlark_type(value):
+                if isinstance(value,str): return "string"
+                return {dict:"dict",list:"list",int:"int",bool:"bool",type(None):"NoneType"}[type(value)]
+            class Physical:
+                def __init__(self,path): self.path=Path(path)
+                def __str__(self): return str(self.path)
+                @property
+                def dirname(self): return Physical(self.path.parent)
+                @property
+                def basename(self): return StarlarkString(self.path.name)
+                @property
+                def realpath(self): return Physical(self.path.resolve(strict=True))
+                @property
+                def exists(self): return self.path.exists()
+                @property
+                def is_dir(self): return self.path.is_dir()
+            output=base/"repository"; output.mkdir()
+            class Context:
+                attr=type("Attributes",(),{"selection":str(selection_path),"selection_sha256":StarlarkString(proof.sha(selection_raw))})()
+                def path(self,value): return value if isinstance(value,Physical) else Physical(value)
+                def read(self,path): return path.path.read_text()
+                def watch(self,path): pass
+                def symlink(self,path,alias):
+                    destination=output/alias; destination.parent.mkdir(parents=True,exist_ok=True); destination.symlink_to(path.path)
+                def file(self,name,raw,executable=False): write(output/name,raw.encode())
+            def fail(message): raise ValueError(message)
+            space={"type":starlark_type,"fail":fail,"json":type("Codec",(),{
+                "decode":staticmethod(lambda raw:convert(json.loads(raw))),"encode":staticmethod(json.dumps)})}
+            text=(Path(__file__).parent/"codex_owned_history_runtime_inputs.bzl").read_text()
+            body=text[:text.index("owned_history_runtime_inputs = repository_rule(")]
+            exec(compile(body,"<actual-owned-history-runtime-declaration>","exec"),space)
+            space["_implementation"](Context())
+            declared_selection=output/"runtime-selection.json"; declared_aliases=output/"input-aliases.json"
+            actual=reader.Reader(declared_selection,proof.sha(selection_raw),declared_aliases,
+                time.monotonic()+60,time.monotonic_ns()+60*10**9)
+            try:
+                declaration=proof.decode(declared_aliases.read_bytes()); self.assertEqual(len(actual.aliases),12)
+                for row in declaration["inputs"]:
+                    path=Path(row["path"]); raw=bodies[path]
+                    self.assertEqual(actual.read(path,proof.sha(raw),proof.MAX_METADATA,len(raw),provenance=True),raw)
+                self.assertEqual(set(actual.aliases),actual.required-{str(declared_selection),str(declared_aliases)})
+                actual.owner.full()
+            finally:
+                actual.close()
 
     def test_reader_requires_unique_declared_paths_and_aliases(self):
         with tempfile.TemporaryDirectory() as temporary:
             root=Path(temporary).resolve(); selection=root/"runtime-selection.json"; aliases=root/"input-aliases.json"
             raw=proof.encoded(self.qualified_selection()); selection.write_bytes(raw); selection.chmod(0o444)
-            for rows in ([{"path":"/declared/one","alias":"input/0"},{"path":"/declared/two","alias":"input/0"}],
-                         [{"path":"/declared/one","alias":"input/0"},{"path":"/declared/two","alias":"input/1"}]):
+            cases = (
+                [{"path":"/declared/one","alias":"input/0"},{"path":"/declared/two","alias":"input/0"}],
+                [{"path":"/declared/one","alias":"input/0"},{"path":"/declared/one","alias":"input/1"}],
+                [{"path":7,"alias":"input/0"},{"path":"/declared/two","alias":"input/1"}],
+                [{"path":"/declared/one","alias":7},{"path":"/declared/two","alias":"input/1"}],
+                [{"path":"/declared/one","alias":"input/0"},{"path":"/declared/two","alias":"input/1"}],
+            )
+            for index,rows in enumerate(cases):
                 aliases.write_bytes(proof.encoded({"kind":"omux-owned-history-runtime-inputs-v3","inputs":rows}))
                 aliases.chmod(0o444)
-                if rows[0]["alias"] == rows[1]["alias"]:
+                if index < len(cases)-1:
                     with self.assertRaises(ValueError):
                         reader.Reader(selection,proof.sha(raw),aliases,time.monotonic()+60,time.monotonic_ns()+60*10**9)
                 else:
@@ -394,10 +483,19 @@ class AdmissionModels(unittest.TestCase):
         self.assertEqual(tuple(map(len,expected.values())),(50,4,6,0))
         changed=dict(raws); name=next(iter(changed)); changed[name]+=b" "
         with self.assertRaises(ValueError): proof.required_tests(changed)
-        for name,key,value in (("native-owned-history/expected-tests.json","state","EXECUTED"),
-                               ("siwc-native-catalog/expected-tests.json","new_methods",19),
-                               ("siwc-native/expected-tests.json","target","//foreign:tests")):
+        mutations = (("native-owned-history/expected-tests.json","state","EXECUTED"),
+                     ("native-owned-history/expected-tests.json","schema_version",True),
+                     ("siwc-native/expected-tests.json","schema_version",True),
+                     ("siwc-native-catalog/expected-tests.json","new_methods",19),
+                     ("siwc-native-catalog/expected-tests.json","native_targets",list(proof.TARGETS)+[proof.TARGETS[0]]),
+                     ("siwc-native/expected-tests.json","target","//foreign:tests"))
+        for name,key,value in mutations:
             contract=proof.decode(raws[name]); contract[key]=value; raw=proof.encoded(contract)
+            with patch.dict(proof.CONTROL_PINS,{name:proof.sha(raw)}):
+                with self.assertRaises(ValueError): proof.required_tests({**raws,name:raw})
+        name="native-owned-history/expected-tests.json"
+        for wrong in ("",7,proof.decode(raws[name])["core_unit_tests"][1]):
+            contract=proof.decode(raws[name]); contract["core_unit_tests"][0]=wrong; raw=proof.encoded(contract)
             with patch.dict(proof.CONTROL_PINS,{name:proof.sha(raw)}):
                 with self.assertRaises(ValueError): proof.required_tests({**raws,name:raw})
 
@@ -417,6 +515,8 @@ class AdmissionModels(unittest.TestCase):
         for key,wrong in (("kind","omux-native-siwc-catalog-content-source-v1"),("native_owned_history_controls_sha256","d"*64)):
             changed=copy.deepcopy(value); changed["source"][key]=wrong
             with self.assertRaises(ValueError): proof.validate_models(changed,expected)
+        changed=copy.deepcopy(value); changed["targets"]=[proof.TARGETS[0],proof.TARGETS[0],*proof.TARGETS[2:]]
+        with self.assertRaises(ValueError): proof.validate_models(changed,expected)
 
     def test_package_parser_refuses_old_family_without_loading_elf(self):
         value={"kind":"native-owner-runtime-proof-candidate"}
