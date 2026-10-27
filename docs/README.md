@@ -5,6 +5,12 @@ The native reset is experimental and unshipped. Start with the
 continue using ordinary terminal applications. The [authority map](authority-map.md)
 resolves design, implementation, evidence and historical release claims.
 
+The current execution plan is the [October 27 native-continuity parallel sprint](plans/omux-native-continuity-sprint-2026-10-27.md),
+with [durable custody notes](agent-notes/2026-10-27-native-continuity-sprint.md)
+and its [implementation ledger](../.goal/omux-native-continuity-2026-10-27.json).
+It preserves the original mixed reset checkout, converges PR #541 with current
+main, and keeps native/live acceptance separate from source and synthetic passes.
+
 The original execution sequence is the [fifteen-hour integrated delivery sprint](plans/omux-integrated-delivery-sprint-2026-10-05.md),
 `2026-10-05 04:03:36–19:03:36 UTC`, with [durable workstream notes](agent-notes/2026-10-05-sess-omux-integrated-delivery.md)
 and the [implementation ledger](../.goal/omux-integrated-delivery-2026-10-05.json).

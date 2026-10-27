@@ -1,0 +1,55 @@
+{
+  "schema_version": 1,
+  "goal": "Ordinary-launch same-process compatible account continuity with preserved native state and no routine login, alternate home or accepted-work replay",
+  "status": "active",
+  "experimental": true,
+  "created_at": "2026-10-27T22:39:39Z",
+  "integration": {
+    "branch": "codex/omux-resident-continuity-20261008",
+    "pr": 541,
+    "base_head": "50e80a767c9e269e2beea39b8d0a004ab6d68ed6",
+    "merged_main": "14ab72a5bd6ff7bfc2b1539a5cb672c159f62f5a",
+    "current_head": "3079f0bc0393cf1f6c3a47b3b5e8d195d4d90c25",
+    "original_checkout_untouched": true,
+    "original_status_manifest": ".goal/omux-original-reset-status-2026-10-27.txt",
+    "original_status_manifest_sha256": "2f66d20329efc6603a6f3e36a43e6bad1b5e228bd9a0bb3e69e48fd40c601ecc"
+  },
+  "evidence_classes": ["source", "synthetic", "native", "installed", "live", "blocked", "unrun"],
+  "gates": {
+    "current_source_baseline": "unrun",
+    "genuine_public_sdk": "unrun",
+    "codex_60_method_native_package": "unrun",
+    "codex_ordinary_accepted_history_resume": "unrun",
+    "normal_original_vault": "blocked_pending_operator_authorization",
+    "two_retained_verified_accounts": "unrun",
+    "real_single_writer_renewal": "unrun",
+    "codex_same_process_live_handoff": "unrun",
+    "browser_attended_consent": "blocked_pending_operator_consent",
+    "browser_verified_provider_acquisition": "unrun",
+    "claude_native_boundary": "source_configuration_only",
+    "claude_same_process_live_handoff": "unrun",
+    "git_exact_repository_live_gate": "unrun",
+    "installed_lifecycle_sc_01_15": "partial_historical_only_current_unrun",
+    "whole_tin_2057": "open"
+  },
+  "lanes": {
+    "L1": {"linear": ["TIN-5338", "TIN-2050"], "state": "planned"},
+    "L2": {"linear": ["TIN-3032", "TIN-5336", "TIN-2052", "TIN-5339"], "state": "planned"},
+    "L3": {"linear": ["TIN-5338", "TIN-5421", "TIN-1818"], "state": "planned"},
+    "L4": {"linear": ["TIN-2063", "TIN-5340", "TIN-2078", "TIN-2071", "TIN-2723", "TIN-5335", "TIN-2830", "TIN-5443"], "state": "planned"},
+    "L5": {"linear": ["TIN-2720"], "state": "planned"},
+    "L6": {"linear": ["TIN-5442"], "state": "planned"},
+    "L7": {"linear": ["TIN-1798", "TIN-2400", "TIN-1803", "TIN-2797"], "state": "planned"},
+    "L8": {"linear": ["TIN-2077", "TIN-1824"], "state": "planned"},
+    "L9": {"linear": ["TIN-5341"], "state": "planned"},
+    "L10": {"linear": ["TIN-2050", "TIN-2805", "TIN-2806"], "state": "planned"},
+    "L11": {"linear": ["TIN-2040", "TIN-5342", "TIN-734", "TIN-2462", "TIN-2796"], "state": "planned"},
+    "L12": {"linear": ["TIN-2057"], "state": "planned"}
+  },
+  "rules": {
+    "build_test_command": "nix develop --command bazelisk",
+    "no_main_merge_without_operator_checkpoint": true,
+    "no_provider_or_vault_access_without_applicable_authorization": true,
+    "no_live_claim_from_synthetic_or_historical_evidence": true
+  }
+}

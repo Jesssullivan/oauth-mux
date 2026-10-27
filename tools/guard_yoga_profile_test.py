@@ -267,11 +267,18 @@ class YogaProfileTests(unittest.TestCase):
 
     def test_effective_masks_and_exact_singleton_readonly_bind_are_required(self):
         home = Path('/home/user')
-        bind = ['/run/user/1000/wayland-0:/srv/proof/wayland.sock']
+        witness = {'source': '/run/user/1000/wayland-0', 'destination': '/srv/proof/wayland.sock',
+                   'proof_root': '/srv/proof', 'uid': self.uid, 'deadline_ns': self.deadline,
+                   'snapshot': self.snapshot}
+        requested = yoga.display.readonly_setting(witness)
+        self.assertEqual(requested, witness['source'] + ':' + witness['destination'] + ':norbind')
+        bind = [requested.removesuffix(':norbind')]
         properties = {'TemporaryFileSystem': yoga.mask_setting(home), 'InaccessiblePaths': '/etc/environment',
                       'BindReadOnlyPaths': bind[0], 'BindPaths': ''}
         yoga.verify_masks(properties, home, bind)
         for change in ({'TemporaryFileSystem': yoga.masks.setting(home=home, profile='installed-browser')},
+                       {'BindReadOnlyPaths': bind[0] + ':rbind'},
+                       {'BindReadOnlyPaths': bind[0] + ':norbind'},
                        {'BindReadOnlyPaths': bind[0] + ' /run/user/1000:/srv/broad'},
                        {'BindPaths': bind[0]}, {'InaccessiblePaths': ''}):
             with self.assertRaises(ValueError):

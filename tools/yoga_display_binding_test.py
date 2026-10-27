@@ -32,6 +32,29 @@ class BindingTests(unittest.TestCase):
                                   "socketDevice": 12, "socketInode": 34, "serverPid": 123})
         self.inspect.assert_called_once_with(self.source, self.uid, self.deadline)
 
+    def test_generated_nonrecursive_leaf_matches_systemd_readback(self):
+        requested = binding.readonly_setting(self.witness, lambda: 1)
+        self.assertEqual(requested, self.binds[0] + ":norbind")
+        # v260.1's systemctl formatter omits the nonrecursive flag.
+        measured = [requested.removesuffix(":norbind")]
+        self.assertEqual(binding.verify_readonly_binding(self.witness, self.snapshot, self.snapshot,
+                                                        measured, [], lambda: 1), self.verify())
+        for readonly, writable in (([measured[0] + ":rbind"], []), ([requested], []),
+                                   (measured * 2, []), (measured, measured)):
+            with self.subTest(readonly=readonly, writable=writable), self.assertRaises(binding.BindingError):
+                binding.verify_readonly_binding(self.witness, self.snapshot, self.snapshot,
+                                               readonly, writable, lambda: 1)
+
+    def test_leaf_request_refuses_changed_selector_snapshot_and_expiry(self):
+        for witness in ({**self.witness, "source": "/run/user/1000"},
+                        {**self.witness, "destination": self.root + "/foreign.sock"},
+                        {**self.witness, "snapshot": {**self.snapshot, "uid": 1001}},
+                        {**self.witness, "extra": True}):
+            with self.assertRaises(binding.BindingError):
+                binding.readonly_setting(witness, lambda: 1)
+        with self.assertRaises(binding.BindingError):
+            binding.readonly_setting(self.witness, lambda: self.deadline)
+
     def test_replacement_owner_mode_pid_and_start_ticks_refuse(self):
         for key, value in (("device", 13), ("inode", 35), ("uid", 1001), ("mode", 0o722),
                            ("pid", 124), ("start_ticks", 457)):
