@@ -960,7 +960,9 @@ pub const Store = struct {
     }
 
     /// Atomically install the successor generation and snapshot after the
-    /// provider responds. Never restore a previous rotating refresh token.
+    /// provider responds. A completed operation replays only its exact retained
+    /// snapshot, successor context and plaintext; it never binds a new result.
+    /// Never restore a previous rotating refresh token.
     pub fn completeRotation(self: *Store, operation_id: []const u8, expected_revision: u64, snapshot_json: []const u8, successor: envelope.Context, plaintext: []const u8) !u64 {
         try self.assertOwner();
         try validateMetadata(self.allocator, snapshot_json);
@@ -978,6 +980,12 @@ pub const Store = struct {
         switch (try parseRotationStatus(try textColumn(operation, 3))) {
             .completed => {
                 const revision = try integerColumn(operation, 4);
+                var current = try self.readSnapshot();
+                defer current.deinit();
+                if (current.revision != revision or !std.mem.eql(u8, current.json, snapshot_json)) return error.OperationConflict;
+                var retained = try self.loadGrant(successor);
+                defer retained.deinit();
+                if (!std.mem.eql(u8, retained.bytes, plaintext)) return error.OperationConflict;
                 try self.exec("COMMIT;");
                 return revision;
             },
@@ -1100,8 +1108,10 @@ pub const Store = struct {
         return revision;
     }
     /// Both encrypted successors, one current family/writer snapshot and the
-    /// original started operation publish atomically. All sealing precedes
-    /// journal writes; pre-reserve rollback/post-reserve poison are unchanged.
+    /// original started operation publish atomically. Exact completed results
+    /// replay without a writer; changed snapshots or successors are conflicts.
+    /// All sealing precedes journal writes; pre-reserve rollback/post-reserve
+    /// poison are unchanged.
     pub fn completeOwnedPairRotation(self: *Store, expected_revision: u64, snapshot_json: []const u8, pair: OwnedPairRotation, successor: OwnedPairSuccessor, fence: *const CommitFence) !u64 {
         try self.assertOwner();
         try self.validateOwnedPair(pair);
@@ -1118,6 +1128,28 @@ pub const Store = struct {
         try fence.check(fence.context, .before_begin);
         try self.exec("BEGIN IMMEDIATE;");
         errdefer self.rollback();
+        const operation = try self.prepare("SELECT account_id,grant_id,generation,state,committed_revision FROM operations WHERE operation_id=?1;");
+        defer finalize(operation);
+        try bindText(operation, 1, pair.operation_id);
+        try expectRow(operation);
+        if (!std.mem.eql(u8, try textColumn(operation, 0), pair.refresh.account_id) or !std.mem.eql(u8, try textColumn(operation, 1), pair.refresh.grant_id) or try integerColumn(operation, 2) != pair.refresh.generation) return error.PairRotationConflict;
+        switch (try parseRotationStatus(try textColumn(operation, 3))) {
+            .completed => {
+                const committed_revision = try integerColumn(operation, 4);
+                var current = try self.readSnapshot();
+                defer current.deinit();
+                if (current.revision != committed_revision or !std.mem.eql(u8, current.json, snapshot_json)) return error.PairRotationConflict;
+                var access = try self.loadGrant(successor.access);
+                defer access.deinit();
+                var refresh = try self.loadGrant(successor.refresh);
+                defer refresh.deinit();
+                if (!std.mem.eql(u8, access.bytes, successor.access_plaintext) or !std.mem.eql(u8, refresh.bytes, successor.refresh_plaintext)) return error.PairRotationConflict;
+                try self.exec("COMMIT;");
+                return committed_revision;
+            },
+            .quarantined => return error.GrantQuarantined,
+            .started => {},
+        }
         const revision = try self.checkRevision(expected_revision);
         try self.verifyOwnedPairRotation(pair);
         // Statement ownership remains local to each row update. The enclosing
@@ -2125,7 +2157,9 @@ test "rotation is owned idempotent and atomically advances ciphertext with metad
     try std.testing.expectError(error.RevisionConflict, store.completeRotation("rotation-1", 0, "{}", next, "second"));
     try std.testing.expectError(error.RotationInProgress, store.loadGrant(test_context));
     try std.testing.expectEqual(@as(u64, 3), try store.completeRotation("rotation-1", 2, "{\"generation\":2}", next, "second"));
-    try std.testing.expectEqual(@as(u64, 3), try store.completeRotation("rotation-1", 2, "{}", next, "second"));
+    try std.testing.expectEqual(@as(u64, 3), try store.completeRotation("rotation-1", 2, "{\"generation\":2}", next, "second"));
+    try std.testing.expectError(error.OperationConflict, store.completeRotation("rotation-1", 2, "{}", next, "second"));
+    try std.testing.expectError(error.OperationConflict, store.completeRotation("rotation-1", 2, "{\"generation\":2}", next, "different-result"));
     try std.testing.expectEqual(RotationStatus.completed, (try store.readOperation("rotation-1")).?.status);
     try std.testing.expectError(error.StaleGeneration, store.loadGrant(test_context));
     var secret = try store.loadGrant(next);
@@ -2539,7 +2573,7 @@ const OwnedPairStorageModel = struct {
     }
 };
 
-test "paired SQLite rotation commits both generations and snapshot once and rejects second writer or replay" {
+test "paired SQLite rotation commits once and replays only the exact bound result" {
     const a = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -2571,7 +2605,11 @@ test "paired SQLite rotation commits both generations and snapshot once and reje
     defer refresh.deinit();
     try std.testing.expectEqualStrings(next.access_plaintext, access.bytes);
     try std.testing.expectEqualStrings(next.refresh_plaintext, refresh.bytes);
+    try std.testing.expectEqual(revision, try store.completeOwnedPairRotation(revision, "{\"paired\":\"completed\"}", pair, next, &fence));
     try std.testing.expectError(error.PairRotationConflict, store.completeOwnedPairRotation(revision, "{}", pair, next, &fence));
+    var changed = next;
+    changed.refresh_plaintext = "{\"refresh_token\":\"synthetic-different-result\",\"client_id\":\"oaiapp_synthetic_pair\"}";
+    try std.testing.expectError(error.PairRotationConflict, store.completeOwnedPairRotation(revision, "{\"paired\":\"completed\"}", pair, changed, &fence));
     try std.testing.expectError(error.StaleGeneration, store.loadGrant(pair.refresh));
     try std.testing.expectEqual(RotationStatus.completed, (try store.readOperation(&operation)).?.status);
 }
