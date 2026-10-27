@@ -63,9 +63,20 @@ export class BrowserService {
   }
 
   async lifecycle() {
-    const saved = (await this.api.storage.local.get(LIFECYCLE_KEY))[LIFECYCLE_KEY] ?? { revision: 0, degraded: [] };
-    if (!saved || typeof saved !== "object" || Array.isArray(saved) || Object.keys(saved).sort().join(",") !== "degraded,revision" || !Number.isSafeInteger(saved.revision) || saved.revision < 0 || !Array.isArray(saved.degraded) || saved.degraded.length > DEGRADED.size || saved.degraded.some(code => !DEGRADED.has(code)) || new Set(saved.degraded).size !== saved.degraded.length) throw new AcquisitionError("invalid_source_metadata");
-    return saved;
+    const stored = (await this.api.storage.local.get(LIFECYCLE_KEY))[LIFECYCLE_KEY];
+    const legacy = stored === undefined || (stored && typeof stored === "object" && !Array.isArray(stored) && Object.keys(stored).sort().join(",") === "degraded,revision");
+    const saved = stored ?? { revision: 0, degraded: [] };
+    if (!saved || typeof saved !== "object" || Array.isArray(saved) || !Number.isSafeInteger(saved.revision) || saved.revision < 0 || !Array.isArray(saved.degraded) || saved.degraded.length > DEGRADED.size || saved.degraded.some(code => !DEGRADED.has(code)) || new Set(saved.degraded).size !== saved.degraded.length) throw new AcquisitionError("invalid_source_metadata");
+    if (!legacy && Object.keys(saved).sort().join(",") !== "cycles,degraded,degradedRevisions,revision") throw new AcquisitionError("invalid_source_metadata");
+    const degradedRevisions = legacy ? Object.fromEntries(saved.degraded.map(code => [code, 0])) : saved.degradedRevisions;
+    const cycles = legacy ? { cleanup: null, reconciliation: null } : saved.cycles;
+    if (!degradedRevisions || typeof degradedRevisions !== "object" || Array.isArray(degradedRevisions) || Object.keys(degradedRevisions).sort().join(",") !== [...saved.degraded].sort().join(",") || Object.entries(degradedRevisions).some(([code, revision]) => !saved.degraded.includes(code) || !Number.isSafeInteger(revision) || revision < 0 || revision > saved.revision)) throw new AcquisitionError("invalid_source_metadata");
+    if (!cycles || typeof cycles !== "object" || Array.isArray(cycles) || Object.keys(cycles).sort().join(",") !== "cleanup,reconciliation") throw new AcquisitionError("invalid_source_metadata");
+    for (const cycle of Object.values(cycles)) {
+      if (cycle === null) continue;
+      if (!cycle || typeof cycle !== "object" || Array.isArray(cycle) || Object.keys(cycle).sort().join(",") !== "fence,ok,remaining" || typeof cycle.ok !== "boolean" || !Number.isSafeInteger(cycle.fence) || cycle.fence < 0 || cycle.fence > saved.revision || !Array.isArray(cycle.remaining) || cycle.remaining.length > 64 || cycle.remaining.some(id => typeof id !== "string" || !/^[A-Za-z0-9._:-]{1,128}$/.test(id)) || new Set(cycle.remaining).size !== cycle.remaining.length) throw new AcquisitionError("invalid_source_metadata");
+    }
+    return { revision: saved.revision, degraded: saved.degraded, degradedRevisions, cycles };
   }
 
   lifecycleSerialized(operation) {
@@ -77,8 +88,8 @@ export class BrowserService {
   async writeUnlocked(values) {
     const lifecycle = await this.lifecycle();
     if (lifecycle.revision === Number.MAX_SAFE_INTEGER) throw new AcquisitionError("invalid_source_metadata");
-    const degraded = values[LIFECYCLE_KEY]?.degraded ?? lifecycle.degraded;
-    await this.api.storage.local.set({ ...values, [LIFECYCLE_KEY]: { revision: lifecycle.revision + 1, degraded } });
+    const candidate = values[LIFECYCLE_KEY] ?? lifecycle;
+    await this.api.storage.local.set({ ...values, [LIFECYCLE_KEY]: { ...candidate, revision: lifecycle.revision + 1 } });
   }
 
   write(values) {
@@ -88,9 +99,57 @@ export class BrowserService {
   updateDegraded(add = [], remove = []) {
     return this.lifecycleSerialized(async () => {
       const lifecycle = await this.lifecycle();
+      if (add.some(code => !DEGRADED.has(code)) || remove.some(code => !DEGRADED.has(code))) throw new AcquisitionError("invalid_source_metadata");
+      if (!add.length && !remove.some(code => lifecycle.degraded.includes(code))) return;
+      const revision = lifecycle.revision + 1;
+      const degradedRevisions = Object.fromEntries(Object.entries(lifecycle.degradedRevisions).filter(([code]) => !remove.includes(code)));
+      for (const code of add) degradedRevisions[code] = revision;
       const degraded = [...new Set([...lifecycle.degraded.filter(code => !remove.includes(code)), ...add])].sort();
-      if (degraded.some(code => !DEGRADED.has(code))) throw new AcquisitionError("invalid_source_metadata");
-      if (degraded.length !== lifecycle.degraded.length || degraded.some((code, index) => code !== lifecycle.degraded[index])) await this.writeUnlocked({ [LIFECYCLE_KEY]: { revision: lifecycle.revision, degraded } });
+      await this.writeUnlocked({ [LIFECYCLE_KEY]: { ...lifecycle, revision, degraded, degradedRevisions } });
+    });
+  }
+
+  beginCycle(kind, ordered) {
+    return this.lifecycleSerialized(async () => {
+      const lifecycle = await this.lifecycle();
+      const existing = lifecycle.cycles[kind];
+      const current = new Set(ordered.map(source => source.sourceId));
+      if (existing) {
+        const remaining = existing.remaining.filter(id => current.has(id));
+        if (remaining.length !== existing.remaining.length) await this.writeUnlocked({ [LIFECYCLE_KEY]: { ...lifecycle, cycles: { ...lifecycle.cycles, [kind]: { ...existing, remaining } } } });
+        const retained = new Set(remaining);
+        return { batch: ordered.filter(source => retained.has(source.sourceId)) };
+      }
+      const cycle = { remaining: ordered.map(source => source.sourceId), fence: lifecycle.revision, ok: true };
+      await this.writeUnlocked({ [LIFECYCLE_KEY]: { ...lifecycle, cycles: { ...lifecycle.cycles, [kind]: cycle } } });
+      return { batch: ordered };
+    });
+  }
+
+  finishCycle(kind, ok, visited) {
+    return this.lifecycleSerialized(async () => {
+      const lifecycle = await this.lifecycle();
+      const existing = lifecycle.cycles[kind];
+      if (!existing) return;
+      const remaining = existing.remaining.filter(id => !visited.has(id));
+      const cycle = { ...existing, ok: existing.ok && ok, remaining };
+      if (remaining.length) {
+        await this.writeUnlocked({ [LIFECYCLE_KEY]: { ...lifecycle, cycles: { ...lifecycle.cycles, [kind]: cycle } } });
+        return;
+      }
+      const candidates = kind === "cleanup" ? ["cleanup_failed"] : ["reconciliation_failed", "cookie_work_overflow"];
+      const remove = cycle.ok ? candidates.filter(code => lifecycle.degraded.includes(code) && lifecycle.degradedRevisions[code] <= cycle.fence) : [];
+      const degraded = lifecycle.degraded.filter(code => !remove.includes(code));
+      const degradedRevisions = Object.fromEntries(Object.entries(lifecycle.degradedRevisions).filter(([code]) => !remove.includes(code)));
+      await this.writeUnlocked({ [LIFECYCLE_KEY]: { ...lifecycle, degraded, degradedRevisions, cycles: { ...lifecycle.cycles, [kind]: null } } });
+    });
+  }
+
+  failCycle(kind) {
+    return this.lifecycleSerialized(async () => {
+      const lifecycle = await this.lifecycle();
+      const existing = lifecycle.cycles[kind];
+      if (existing && existing.ok) await this.writeUnlocked({ [LIFECYCLE_KEY]: { ...lifecycle, cycles: { ...lifecycle.cycles, [kind]: { ...existing, ok: false } } } });
     });
   }
 
@@ -453,14 +512,15 @@ export class BrowserService {
       if (cursor !== undefined && (typeof cursor !== "string" || !/^[A-Za-z0-9._:-]{1,128}$/.test(cursor))) throw new AcquisitionError("invalid_source_metadata");
       const offset = Math.max(0, entries.findIndex(entry => entry.sourceId === cursor));
       const ordered = [...entries.slice(offset), ...entries.slice(0, offset)];
+      const { batch } = await this.beginCycle("cleanup", ordered);
       let failure;
-      let visited = 0;
-      for (const [index, entry] of ordered.entries()) {
+      const visited = new Set();
+      for (const entry of batch) {
         if (this.monotonicNow() >= this.activeBudget.deadline || this.activeBudget.items >= 8) break;
         // Persist only the next opaque source ID before work. A worker restart
         // must not strand later removals behind repeatedly failing contexts.
         // This hint confers no source, permission or mutation authority.
-        await this.write({ [CLEANUP_CURSOR_KEY]: ordered[(index + 1) % ordered.length].sourceId });
+        await this.write({ [CLEANUP_CURSOR_KEY]: ordered[(ordered.indexOf(entry) + 1) % ordered.length].sourceId });
         if (this.monotonicNow() >= this.activeBudget.deadline) break;
         const adapter = getAdapter(entry.adapter, { allowFixture: this.allowFixture });
         // A retained, validated Disconnect is removal intent even when an
@@ -468,14 +528,14 @@ export class BrowserService {
         if (states[entry.sourceId] === "pending_disconnect" || requests[entry.sourceId]?.method === "browser.disconnect" || !await this.api.permissions.contains({ permissions: ["cookies"], origins: [hostPermission(adapter)] })) {
           try { await this.disconnectSource(entry, adapter); } catch (error) { failure ??= error; }
         }
-        visited++;
+        visited.add(entry.sourceId);
       }
-      const cycleComplete = visited === ordered.length || (visited > 0 && ordered[visited - 1] === ordered[ordered.length - 1]);
-      const complete = visited === ordered.length && !failure;
-      await this.updateDegraded(cycleComplete ? [] : ["cleanup_deferred"], [...(cycleComplete ? ["cleanup_deferred"] : []), ...(complete ? ["cleanup_failed"] : [])]);
+      const complete = visited.size === batch.length;
+      await this.updateDegraded(complete ? [] : ["cleanup_deferred"], complete ? ["cleanup_deferred"] : []);
+      await this.finishCycle("cleanup", !failure, visited);
       if (failure) throw failure;
       } catch (error) {
-        if (!(error instanceof AcquisitionError && error.code === "invalid_source_metadata")) try { await this.updateDegraded(["cleanup_failed"]); } catch {}
+        if (!(error instanceof AcquisitionError && error.code === "invalid_source_metadata")) try { await this.failCycle("cleanup"); await this.updateDegraded(["cleanup_failed"]); } catch {}
         throw error;
       } finally { this.activeBudget = null; }
     });
@@ -493,13 +553,14 @@ export class BrowserService {
       if (cursor !== undefined && (typeof cursor !== "string" || !/^[A-Za-z0-9._:-]{1,128}$/.test(cursor))) throw new AcquisitionError("invalid_source_metadata");
       const offset = entries.length ? (cursor === undefined ? this.reconcileCursor % entries.length : Math.max(0, entries.findIndex(entry => entry.sourceId === cursor))) : 0;
       const ordered = [...entries.slice(offset), ...entries.slice(0, offset)];
-      let visited = 0;
+      const { batch } = await this.beginCycle("reconciliation", ordered);
+      const visited = new Set();
       let incomplete = false;
-      for (const source of ordered) {
+      for (const source of batch) {
         if (this.monotonicNow() >= this.activeBudget.deadline || this.activeBudget.items >= 8) break;
         this.reconcileCursor = entries.length ? (entries.indexOf(source) + 1) % entries.length : 0;
         await this.write({ [RECOVERY_CURSOR_KEY]: ordered[(ordered.indexOf(source) + 1) % ordered.length].sourceId });
-        visited++;
+        visited.add(source.sourceId);
         if (states[source.sourceId] === "pending_disconnect") { incomplete = true; continue; }
         const adapter = getAdapter(source.adapter, { allowFixture: this.allowFixture });
         if (!await this.api.permissions.contains({ permissions: ["cookies"], origins: [hostPermission(adapter)] })) { incomplete = true; continue; }
@@ -510,13 +571,13 @@ export class BrowserService {
         }
         try { await this.reconcileSource(source, adapter); } catch (error) { failure ??= error; }
       }
-      const cycleComplete = visited === ordered.length || (visited > 0 && ordered[visited - 1] === ordered[ordered.length - 1]);
-      const complete = visited === ordered.length && !failure && !incomplete;
-      await this.updateDegraded(cycleComplete ? [] : ["reconciliation_deferred"], [...(cycleComplete ? ["reconciliation_deferred"] : []), ...(complete ? ["reconciliation_failed", "cookie_work_overflow"] : [])]);
+      const complete = visited.size === batch.length;
+      await this.updateDegraded(complete ? [] : ["reconciliation_deferred"], complete ? ["reconciliation_deferred"] : []);
+      await this.finishCycle("reconciliation", !failure && !incomplete, visited);
       if (failure) throw failure;
       return this.status();
       } catch (error) {
-        if (!(error instanceof AcquisitionError && error.code === "invalid_source_metadata")) try { await this.updateDegraded(["reconciliation_failed"]); } catch {}
+        if (!(error instanceof AcquisitionError && error.code === "invalid_source_metadata")) try { await this.failCycle("reconciliation"); await this.updateDegraded(["reconciliation_failed"]); } catch {}
         throw error;
       } finally { this.activeBudget = null; this.startupBudget = null; }
     });

@@ -822,7 +822,8 @@ test("startup holds unknown Connect removals while other cleanup retains the eig
   assert.equal(first.activeBudget, null);
   await first.reconcileSources();
   assert.equal(mock.messages.length, 8, "source reconciliation cannot renew cleanup's startup budget");
-  await assert.rejects(restart().reconcilePermissions(), fails("connect_outcome_unknown"));
+  await restart().reconcilePermissions();
+  assert.ok(mock.persisted.omuxSourceLifecycleV1.degraded.includes("cleanup_failed"));
   assert.equal(mock.messages.length, 10);
   assert.equal(mock.messages[8].id, "original-removal-8");
   assert.equal(mock.messages[9].id, "original-removal-9");
@@ -902,8 +903,9 @@ test("cleanup continues past repeatedly unaccepted removals after worker restart
   assert.deepEqual(mock.persisted.omuxSourceMetadataV1, mock.entries);
   await first.reconcileSources();
   assert.equal(mock.messages.length, 8, "source reconciliation cannot renew the shared startup budget");
-  await assert.rejects(mock.restart().reconcilePermissions(), fails("invalid_native_response"));
-  assert.equal(mock.messages.length, 16);
+  await mock.restart().reconcilePermissions();
+  assert.ok(mock.persisted.omuxSourceLifecycleV1.degraded.includes("cleanup_failed"));
+  assert.equal(mock.messages.length, 12);
   assert.deepEqual(mock.messages.slice(8, 12).map(message => message.params.sourceId), mock.entries.slice(8).map(entry => entry.sourceId));
   assert.deepEqual(mock.persisted.omuxSourceMetadataV1, mock.entries.slice(0, 8), "later revoked contexts complete despite earlier failures");
   for (const message of mock.messages) {
@@ -930,8 +932,12 @@ test("cleanup advances after a failed request consumes the original startup dead
   assert.equal(mock.messages.length, 1);
   mock.api.runtime.connectNative = () => nativePort({ messages: mock.messages });
   await mock.restart().reconcilePermissions();
-  assert.deepEqual(mock.messages.slice(1).map(message => message.params.sourceId), ["cleanup-source-1", "cleanup-source-2", "cleanup-source-0"]);
+  assert.deepEqual(mock.messages.slice(1).map(message => message.params.sourceId), ["cleanup-source-1", "cleanup-source-2"]);
+  await mock.restart().reconcilePermissions();
+  assert.equal(mock.messages.at(-1).params.sourceId, "cleanup-source-0");
   assert.equal(mock.messages.at(-1).id, "original-removal-0");
+  await mock.restart().reconcileSources();
+  assert.deepEqual(mock.persisted.omuxSourceLifecycleV1.degraded, []);
   assert.deepEqual(mock.persisted.omuxSourceMetadataV1, []);
   assert.deepEqual(mock.persisted.omuxSourceRequestsV1, {});
 });
@@ -969,7 +975,7 @@ test("cleanup does not dispatch when persisting its cursor consumes the startup 
   const mock = cleanupContexts(2);
   let clock = 0;
   const save = mock.api.storage.local.set;
-  mock.api.storage.local.set = async value => { await save(value); clock = 10000; };
+  mock.api.storage.local.set = async value => { await save(value); if (Object.hasOwn(value, "omuxSourceCleanupCursorV1")) clock = 10000; };
   const service = mock.restart({ monotonicNow: () => clock });
   await service.reconcilePermissions();
   await service.reconcileSources();
@@ -1582,8 +1588,10 @@ test("recovery queries retain the eight-operation cap and durable continuation a
   assert.equal(mock.messages.length, 8);
   assert.equal(mock.persisted.omuxConnectRecoveryCursorV1, sources[8].sourceId);
   await assert.rejects(mock.restart().reconcileSources(), fails("connect_outcome_unknown"));
-  assert.equal(mock.messages.length, 16);
+  assert.equal(mock.messages.length, 10);
   assert.deepEqual(mock.messages.slice(8, 10).map(message => message.params.sourceId), [sources[8].sourceId, sources[9].sourceId]);
+  await assert.rejects(mock.restart().reconcileSources(), fails("connect_outcome_unknown"));
+  assert.equal(mock.messages.length, 18);
   assert.equal(mock.messages.every(message => message.method === "browser.connectOutcome"), true);
   assert.equal(mock.daemon.receipts.size, 0);
 });
@@ -1594,6 +1602,7 @@ test("unknown Connect outcomes and degraded revisions survive restart with redac
   await assert.rejects(mock.service.command({ command: "connect", adapter: "codex" }), fails("native_host_unavailable"));
   const source = mock.persisted.omuxSourceMetadataV1[0];
   const pending = structuredClone(mock.persisted.omuxSourceRequestsV1[source.sourceId]);
+  mock.daemon.receipts.clear();
   await assert.rejects(mock.restart().reconcileSources(), fails("connect_outcome_unknown"));
   assert.equal(mock.persisted.omuxSourceRequestsV1[source.sourceId].knownOutcome, "unknown");
   const status = await mock.restart().command({ command: "status", adapter: "codex" });
@@ -1666,6 +1675,62 @@ test("background reconciles authorized sources even when retained cleanup fails"
     if (previous) Object.defineProperty(globalThis, "browser", previous);
     else delete globalThis.browser;
   }
+});
+
+test("reconciliation clears older failures and overflow after successful coverage across bounded runs", async () => {
+  const mock = browserMock({ selectedAdapter: "codex" });
+  const sources = Array.from({ length: 10 }, (_, index) => ({ adapter: "codex", sourceId: `cycle-source-${index}`, storeId: `cycle-store-${index}` }));
+  mock.persisted.omuxSourceMetadataV1 = sources;
+  mock.persisted.omuxSourceStatesV1 = Object.fromEntries(sources.map(source => [source.sourceId, "connected_schema_unproven"]));
+  await mock.service.recordDegraded("cookie_work_overflow");
+  await mock.service.recordDegraded("reconciliation_failed");
+  const restart = () => new BrowserService({ api: mock.api, browserKind: "firefox", randomId: (() => { let id = 0; return () => `cycle-health-${++id}`; })(), monotonicNow: () => 0 });
+  await restart().reconcileSources();
+  assert.equal(mock.messages.length, 8);
+  assert.ok(mock.persisted.omuxSourceLifecycleV1.degraded.includes("cookie_work_overflow"));
+  assert.ok(mock.persisted.omuxSourceLifecycleV1.degraded.includes("reconciliation_failed"));
+  assert.equal(mock.persisted.omuxSourceLifecycleV1.cycles.reconciliation.remaining.length, 2);
+  const status = await restart().reconcileSources();
+  assert.equal(mock.messages.length, 10);
+  assert.deepEqual(status.degraded, []);
+  assert.equal(mock.persisted.omuxSourceLifecycleV1.cycles.reconciliation, null);
+});
+
+test("cleanup clears an older failure after successful coverage across bounded runs", async () => {
+  const mock = cleanupContexts(10);
+  const first = mock.restart();
+  await first.recordDegraded("cleanup_failed");
+  await first.reconcilePermissions();
+  assert.equal(mock.messages.length, 8);
+  assert.deepEqual(mock.persisted.omuxSourceLifecycleV1.degraded, ["cleanup_deferred", "cleanup_failed"]);
+  assert.equal(mock.persisted.omuxSourceLifecycleV1.cycles.cleanup.remaining.length, 2);
+  await mock.restart().reconcilePermissions();
+  assert.equal(mock.messages.length, 10);
+  assert.deepEqual(mock.persisted.omuxSourceLifecycleV1.degraded, []);
+  assert.equal(mock.persisted.omuxSourceLifecycleV1.cycles.cleanup, null);
+  assert.deepEqual(mock.persisted.omuxSourceMetadataV1, []);
+});
+
+test("overflow and failure arriving during reconciliation are fenced until a newer successful cycle", async () => {
+  const mock = browserMock({ selectedAdapter: "codex" });
+  const source = { adapter: "codex", sourceId: "fenced-source", storeId: "fenced-store" };
+  mock.persisted.omuxSourceMetadataV1 = [source];
+  mock.persisted.omuxSourceStatesV1 = { [source.sourceId]: "connected_schema_unproven" };
+  const finish = mock.service.finishCycle.bind(mock.service);
+  mock.service.finishCycle = async (kind, ...args) => {
+    if (kind === "reconciliation") {
+      await mock.service.recordDegraded("cookie_work_overflow");
+      await mock.service.recordDegraded("reconciliation_failed");
+    }
+    return finish(kind, ...args);
+  };
+  const first = await mock.service.reconcileSources();
+  assert.deepEqual(first.degraded, ["cookie_work_overflow", "reconciliation_failed"]);
+  assert.equal(mock.persisted.omuxSourceLifecycleV1.cycles.reconciliation, null);
+  mock.service.finishCycle = finish;
+  const second = await mock.service.reconcileSources();
+  assert.deepEqual(second.degraded, []);
+  assert.equal(mock.messages.length, 2);
 });
 
 test("generated manifests grant no blanket sites, page scripts, browser debugging, or fixture origin", async () => {
