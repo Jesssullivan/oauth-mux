@@ -370,7 +370,7 @@ python_binary(
 python_test(
     name = "yoga_session_qualification_test",
     main = "yoga_session_qualification_test.py",
-    srcs = ["yoga_session_qualification.py", "guard_yoga_profile.py", "yoga_python_role_alias.py", "yoga_wrapper_companion_capture.py", "system_mask_policy.py",
+    srcs = ["yoga_session_qualification.py", "guard_cache.py", "guard_yoga_profile.py", "yoga_python_role_alias.py", "yoga_wrapper_companion_capture.py", "system_mask_policy.py",
             "guard_yoga_toolbar_reserved.py", "guard_native_seed_plan_reserved.py",
             "guard_resident_observation.py", "guard_resident_enrollment_profile.py",
             "guard_yoga_installed_workspace.py", "yoga_installed_controller_support.py",

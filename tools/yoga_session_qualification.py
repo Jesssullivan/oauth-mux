@@ -152,7 +152,7 @@ def graph_capture(repository, deadline_ns, *, now=time.monotonic_ns):
         raise
     traversed, path_bytes, total = 0, 0, 0
     fixed = {"BUILD", "BUILD.bazel", "MODULE.bazel", "MODULE.bazel.lock", "WORKSPACE", "WORKSPACE.bazel",
-             "flake.nix", "flake.lock", ".bazelrc", ".bazelversion"}
+             "flake.nix", "flake.lock", ".bazelignore", ".bazelrc", ".bazelversion"}
     output_links = {"bazel-bin", "bazel-out", "bazel-testlogs", "bazel-" + root.name}
     try:
         pending = [("", root_fd, 0)]
