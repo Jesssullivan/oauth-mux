@@ -142,7 +142,7 @@ class HistorySourceTests(unittest.TestCase):
         import json
         text=(Path(__file__).parent/'codex_native_siwc_catalog_model_inputs.bzl').read_text()
         body=text[text.index('def _retained('):text.index('def _implementation(')]
-        run='/srv/fast-local/jess/state/codex/omux-integrated-execution-20261005/01234567-0123-0123-0123-0123456789ab'
+        run='/declared-model-epoch/01234567-0123-0123-0123-0123456789ab'
         class StarlarkString(str):
             # This local seam preserves Starlark string operations used by the
             # literal declaration body; it makes no filesystem/custody claim.

@@ -13,8 +13,6 @@ import owned_history_runtime as proof
 PROFILE = "native-owned-history-cli-reserved"
 TARGETS = ["//tools:codex_native_owned_history_cli_test","//tools:codex_native_owned_history_cli_producer"]
 OUTPUT_NAMES = {"codex-original","runtime.tar.gz","runtime-manifest.json","runtime-receipt.json","cli-stdout.log","cli-stderr.log"}
-PUBLIC_ROOTS = ("/home/jess/.local/state/omux-execution-20261005",
-                "/srv/fast-local/jess/state/codex/omux-integrated-execution-20261005")
 
 
 def xml_success(raw):
@@ -44,7 +42,7 @@ def selected(raw):
     proof.need(re.fullmatch(r"[0-9a-f]{40}",producer["source_commit"]) is not None)
     outer = Path(producer["receipt"])
     proof.need(outer.is_absolute() and str(outer) == os.path.normpath(str(outer))
-        and outer.name == "receipt.json" and str(outer.parent.parent) in PUBLIC_ROOTS
+        and outer.name == "receipt.json"
         and re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}",outer.parent.name) is not None)
     prefix = str(outer.parent/"output-base/execroot/_main/bazel-out")+"/"
     suffix = "/testlogs/tools/codex_native_owned_history_cli_producer/test.outputs/native-owned-history-cli"
@@ -185,9 +183,13 @@ class Reader:
             proof.need(set(document) == {"kind","inputs"} and document["kind"] == "omux-owned-history-runtime-inputs-v3"
                        and type(document["inputs"]) is list and len(document["inputs"]) <= 32)
             self.aliases = {}
+            declared_aliases = set()
             for row in document["inputs"]:
-                proof.need(set(row) == {"path","alias"} and row["path"] not in self.aliases)
+                proof.need(type(row) is dict and set(row) == {"path","alias"}
+                    and type(row["path"]) is str and type(row["alias"]) is str
+                    and row["path"] not in self.aliases and row["alias"] not in declared_aliases)
                 proof.safe_name(row["alias"]); proof.need(row["alias"].startswith("input/"))
+                declared_aliases.add(row["alias"])
                 self.aliases[row["path"]] = self.alias_path.parent/row["alias"]
             self.required = {str(self.selection_path),str(self.alias_path)}
         except BaseException as primary:

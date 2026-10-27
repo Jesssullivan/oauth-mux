@@ -223,10 +223,31 @@ def required_tests(raws):
     values = {name:decode(raw) for name,raw in raws.items() if sha(raw) == CONTROL_PINS[name]}
     need(len(values) == 3)
     old, catalog, history = (values[name] for name in CONTROL_PINS)
+    need(set(old) == {"schema_version","kind","status","binary_target","coverage","default_build_target",
+        "default_regression_target","expected","target"}
+        and old["schema_version"] == 1 and old["kind"] == "native-siwc-exact-model-names-v1"
+        and old["status"] == "DECLARED-UNRUN" and old["target"] == TARGETS[0]
+        and old["default_regression_target"] == TARGETS[0])
+    need(set(catalog) == {"V4_original_15_methods_preserved_unrun","app_server_unit_tests","core_unit_tests",
+        "default_builds","native_targets","new_methods","no_mirrored_harness_or_filtered_compile","status","tui_unit_tests"}
+        and catalog["V4_original_15_methods_preserved_unrun"] is True
+        and catalog["new_methods"] == 20 and catalog["no_mirrored_harness_or_filtered_compile"] is True
+        and catalog["status"] == "ALL_UNRUN" and set(catalog["native_targets"]) == set(TARGETS))
+    need(set(history) == {"app_server_unit_tests","core_unit_tests","ignored_child_fixture","kind","native_targets",
+        "new_normal_methods","not_compiled_or_executed","preserve_existing_catalog_methods",
+        "required_combined_named_methods","schema_version","state","unfiltered_default_targets"}
+        and history["schema_version"] == 1 and history["kind"] == "owned-history-v3-required-native-methods"
+        and history["state"] == "ALL_UNRUN" and history["new_normal_methods"] == 25
+        and history["not_compiled_or_executed"] is True and history["unfiltered_default_targets"] is True
+        and history["native_targets"] == list(TARGETS)
+        and history["preserve_existing_catalog_methods"] == {"core":30,"tui":4,"app_server":1,"total":35}
+        and history["required_combined_named_methods"] == {"core":50,"tui":4,"app_server":6,"models_manager":0,"total":60})
     result = {TARGETS[0]:catalog["core_unit_tests"]+old["expected"]+history["core_unit_tests"],
               TARGETS[1]:catalog["tui_unit_tests"],
               TARGETS[2]:catalog["app_server_unit_tests"]+history["app_server_unit_tests"], TARGETS[3]:[]}
-    need(tuple(map(len,result.values())) == (50,4,6,0) and len({name for names in result.values() for name in names}) == 60)
+    names = [name for rows in result.values() for name in rows]
+    need(tuple(map(len,result.values())) == (50,4,6,0)
+        and all(type(name) is str and bool(name) for name in names) and len(names) == len(set(names)) == 60)
     return result
 
 
@@ -245,7 +266,9 @@ def validate_models(value, expected):
         need(row["required_passed"] == expected[target] and row["failed"] == row["filtered_out"] == 0
              and type(row["passed"]) is int and row["passed"] >= len(expected[target]))
         pin(row["log_sha256"])
-    need(len(value["source"]["patch_sha256"]) == 13 and value["source"]["patch_sha256"][-1] == HISTORY_PATCH)
+    need(value["source"]["kind"] == "omux-native-siwc-catalog-owned-history-source-v3"
+        and value["source"]["native_owned_history_controls_sha256"] == HISTORY_CONTROL
+        and len(value["source"]["patch_sha256"]) == 13 and value["source"]["patch_sha256"][-1] == HISTORY_PATCH)
     pin(value["source"]["receipt_sha256"]); pin(value["source"]["inventory_sha256"])
 
 

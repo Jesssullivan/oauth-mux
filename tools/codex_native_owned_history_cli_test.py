@@ -335,6 +335,37 @@ class AdmissionModels(unittest.TestCase):
         with self.assertRaises(ValueError): reader.selected(cold)
         with self.assertRaises(ValueError): reader.selected(proof.encoded({"schema_version":1,"kind":"omux-direct-native-tui-package-pin-v1"}))
 
+    def qualified_selection(self,epoch="/declared-input/01234567-0123-0123-0123-0123456789ab"):
+        outer=Path(epoch)/"receipt.json"
+        root=outer.parent/"output-base/execroot/_main/bazel-out/k8-opt/testlogs/tools/codex_native_owned_history_cli_producer/test.outputs/native-owned-history-cli"
+        return {"schema_version":1,"kind":proof.SELECTION_KIND,"status":"qualified-history13-cli-package",
+            "package":{"root":str(root),"files":{name:{"sha256":str(index+1)*64,"bytes":1}
+                for index,name in enumerate(sorted(reader.OUTPUT_NAMES))},
+            "producer":{"receipt":str(outer),"sha256":"a"*64,"source_commit":"b"*40,"graph_sha256":"c"*64}}}
+
+    def test_selection_derives_package_root_from_declared_receipt_epoch(self):
+        value=self.qualified_selection()
+        self.assertEqual(reader.selected(proof.encoded(value)),value["package"])
+        changed=copy.deepcopy(value)
+        changed["package"]["root"]=changed["package"]["root"].replace("/declared-input/","/foreign-input/")
+        with self.assertRaises(ValueError): reader.selected(proof.encoded(changed))
+
+    def test_reader_requires_unique_declared_paths_and_aliases(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root=Path(temporary).resolve(); selection=root/"runtime-selection.json"; aliases=root/"input-aliases.json"
+            raw=proof.encoded(self.qualified_selection()); selection.write_bytes(raw); selection.chmod(0o444)
+            for rows in ([{"path":"/declared/one","alias":"input/0"},{"path":"/declared/two","alias":"input/0"}],
+                         [{"path":"/declared/one","alias":"input/0"},{"path":"/declared/two","alias":"input/1"}]):
+                aliases.write_bytes(proof.encoded({"kind":"omux-owned-history-runtime-inputs-v3","inputs":rows}))
+                aliases.chmod(0o444)
+                if rows[0]["alias"] == rows[1]["alias"]:
+                    with self.assertRaises(ValueError):
+                        reader.Reader(selection,proof.sha(raw),aliases,time.monotonic()+60,time.monotonic_ns()+60*10**9)
+                else:
+                    actual=reader.Reader(selection,proof.sha(raw),aliases,time.monotonic()+60,time.monotonic_ns()+60*10**9)
+                    self.assertEqual(len(actual.aliases),2); actual.close()
+                aliases.chmod(0o644)
+
     def test_exact_declaration_control_644_reaches_real_cold_refusal_and_closes(self):
         with tempfile.TemporaryDirectory() as temporary:
             root=Path(temporary).resolve(); control=root/"runtime-selection.json"
@@ -363,6 +394,29 @@ class AdmissionModels(unittest.TestCase):
         self.assertEqual(tuple(map(len,expected.values())),(50,4,6,0))
         changed=dict(raws); name=next(iter(changed)); changed[name]+=b" "
         with self.assertRaises(ValueError): proof.required_tests(changed)
+        for name,key,value in (("native-owned-history/expected-tests.json","state","EXECUTED"),
+                               ("siwc-native-catalog/expected-tests.json","new_methods",19),
+                               ("siwc-native/expected-tests.json","target","//foreign:tests")):
+            contract=proof.decode(raws[name]); contract[key]=value; raw=proof.encoded(contract)
+            with patch.dict(proof.CONTROL_PINS,{name:proof.sha(raw)}):
+                with self.assertRaises(ValueError): proof.required_tests({**raws,name:raw})
+
+    def test_model_acceptance_requires_exact_history_source_and_control(self):
+        root=Path(__file__).parent.parent/"integrations/codex-upstream"
+        expected=proof.required_tests({name:(root/name).read_bytes() for name in proof.CONTROL_PINS})
+        value={"kind":"omux-native-siwc-catalog-models-v1","status":"executed-normal-native-unit-targets-catalog-test-only",
+            "targets":list(proof.TARGETS),"new_catalog_methods_passed":20,"original_v4_methods_passed":15,
+            "owned_history_methods_passed":25,"normal_unit_target_regressions_passed":True,
+            "default_cli_binary_qualified":False,"native_image_qualified":False,
+            "installed_or_ordinary_native_qualified":False,"provider_qualified":False,
+            "actual_libtest":{target:{"required_passed":expected[target],"failed":0,"filtered_out":0,
+                "passed":len(expected[target]),"log_sha256":str(index+1)*64} for index,target in enumerate(proof.TARGETS)},
+            "source":{"kind":cli.models.history.KIND,"native_owned_history_controls_sha256":proof.HISTORY_CONTROL,
+                "patch_sha256":["a"*64]*12+[proof.HISTORY_PATCH],"receipt_sha256":"b"*64,"inventory_sha256":"c"*64}}
+        proof.validate_models(value,expected)
+        for key,wrong in (("kind","omux-native-siwc-catalog-content-source-v1"),("native_owned_history_controls_sha256","d"*64)):
+            changed=copy.deepcopy(value); changed["source"][key]=wrong
+            with self.assertRaises(ValueError): proof.validate_models(changed,expected)
 
     def test_package_parser_refuses_old_family_without_loading_elf(self):
         value={"kind":"native-owner-runtime-proof-candidate"}
