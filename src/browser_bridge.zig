@@ -90,6 +90,7 @@ pub const Validated = struct {
     expected_revision: ?u64 = null,
     expected_generation: ?u64 = null,
     capsule: ?std.json.Value = null,
+    source_context: ?BrowserContext = null,
     capsule_context: ?BrowserContext = null,
     observation: ?std.json.Value = null,
     browser_bound: bool = false,
@@ -313,7 +314,7 @@ pub fn validateIngress(value: std.json.Value, allow_fixture: bool) Error!Validat
         .reconcile, .disconnect => &.{},
     };
     const optional: []const []const u8 = switch (method) {
-        .connect => &.{ "operationId", "expectedRevision" },
+        .connect => &.{ "operationId", "expectedRevision", "context" },
         .connect_outcome => &.{ "operationId", "expectedRevision" },
         .disconnect => &.{ "expectedGeneration", "operationId", "expectedRevision" },
         .health => unreachable,
@@ -335,7 +336,7 @@ pub fn validateIngress(value: std.json.Value, allow_fixture: bool) Error!Validat
     if ((method == .connect or method == .disconnect) and (operation_id == null) != (expected_revision == null)) return error.InvalidRequest;
     if (method == .disconnect and operation_id != null and expected_generation == null) return error.InvalidRequest;
     if (expected_generation != null and expected_generation.? == 0) return error.InvalidRequest;
-    return .{ .id = id, .method = method, .adapter = adapter, .source_id = source_id, .origin = origin, .provenance = try validateProvenance(try member(params, "provenance")), .operation_id = operation_id, .expected_revision = expected_revision, .expected_generation = expected_generation };
+    return .{ .id = id, .method = method, .adapter = adapter, .source_id = source_id, .origin = origin, .provenance = try validateProvenance(try member(params, "provenance")), .operation_id = operation_id, .expected_revision = expected_revision, .expected_generation = expected_generation, .source_context = if (method == .connect) if (params.object.get("context")) |context| try verifyBrowserContext(context, policy(adapter)) else null else null };
 }
 
 pub fn validateRequest(value: std.json.Value, allow_fixture: bool, now_unix: i64) Error!Validated {

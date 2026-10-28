@@ -38,6 +38,7 @@ pub const Endpoint = enum {
     codex_usage,
     openai_model_catalog,
     fixture_identity,
+    browser_fixture_identity,
     fixture_tls_identity,
     codex_oauth_token,
     omux_oss_oauth_token,
@@ -53,6 +54,7 @@ pub const Endpoint = enum {
             .codex_identity, .codex_usage => "https://chatgpt.com",
             .openai_model_catalog => "https://api.openai.com",
             .fixture_identity => "http://127.0.0.1",
+            .browser_fixture_identity => "https://fixture.invalid",
             .fixture_tls_identity => "https://localhost",
             .codex_oauth_token, .omux_oss_oauth_token, .openai_jwks => "https://auth.openai.com",
             .fixture_oauth_token, .fixture_oss_oauth_token, .fixture_jwks, .fixture_siwc_catalog => "http://127.0.0.1",
@@ -66,6 +68,7 @@ pub const Endpoint = enum {
             .codex_identity, .codex_usage => "/backend-api/wham/usage",
             .openai_model_catalog, .fixture_siwc_catalog => "/v1/models",
             .fixture_identity, .fixture_tls_identity => "/identity",
+            .browser_fixture_identity => "/account",
             .codex_oauth_token, .fixture_oauth_token => "/oauth/token",
             .omux_oss_oauth_token, .fixture_oss_oauth_token => "/api/accounts/oauth/token",
             .openai_jwks, .fixture_jwks => "/.well-known/jwks.json",
@@ -78,6 +81,7 @@ pub const Endpoint = enum {
             .codex_identity, .codex_usage => "chatgpt.com",
             .openai_model_catalog => "api.openai.com",
             .fixture_identity => "127.0.0.1",
+            .browser_fixture_identity => "fixture.invalid",
             .fixture_tls_identity => "localhost",
             .codex_oauth_token, .omux_oss_oauth_token, .openai_jwks => "auth.openai.com",
             .fixture_oauth_token, .fixture_oss_oauth_token, .fixture_jwks, .fixture_siwc_catalog => "127.0.0.1",
@@ -86,7 +90,7 @@ pub const Endpoint = enum {
 
     pub fn provesIdentity(self: Endpoint) bool {
         return switch (self) {
-            .github_identity, .codex_identity, .codex_usage, .fixture_identity, .fixture_tls_identity => true,
+            .github_identity, .codex_identity, .codex_usage, .fixture_identity, .browser_fixture_identity, .fixture_tls_identity => true,
             .github_capacity, .openai_model_catalog, .codex_oauth_token, .omux_oss_oauth_token, .fixture_oauth_token, .fixture_oss_oauth_token, .openai_jwks, .fixture_jwks, .fixture_siwc_catalog => false,
         };
     }
@@ -157,17 +161,23 @@ pub const Request = struct {
         if (self.browser_authorization) |auth| {
             if (auth.purpose != .identity_observation or !self.endpoint.provesIdentity() or !std.mem.eql(u8, auth.audience, self.endpoint.origin()) or
                 !std.mem.eql(u8, auth.host, self.endpoint.host()) or !std.mem.eql(u8, auth.request_path, self.endpoint.path())) return error.CredentialAudienceMismatch;
-            if (!validHandle(auth.store_id) or self.endpoint == .fixture_identity or self.endpoint == .fixture_tls_identity) return error.InvalidCredential;
+            if (!validBrowserStoreId(auth.store_id) or self.endpoint == .fixture_identity or self.endpoint == .fixture_tls_identity) return error.InvalidCredential;
             if (auth.partition_key) |key| try browser.validatePartition(key);
             if (auth.first_party_domain) |domain| if (!browser.validFirstPartyDomain(domain)) return error.InvalidCredential;
             const now = wallClockSeconds();
             if (auth.custody_until_unix <= now or (auth.provider_expires_unix != null and auth.provider_expires_unix.? <= now)) return error.CredentialExpired;
         }
-        if (self.endpoint == .fixture_identity or self.endpoint == .fixture_tls_identity) {
+        if (self.endpoint == .fixture_identity or self.endpoint == .browser_fixture_identity or self.endpoint == .fixture_tls_identity) {
             if (!fixtures_enabled or self.fixture_port == 0) return error.UndeclaredEndpoint;
         } else if (self.fixture_port != 0) return error.UndeclaredEndpoint;
     }
 };
+
+fn validBrowserStoreId(value: []const u8) bool {
+    if (value.len == 0 or value.len > 128) return false;
+    for (value) |byte| if (!std.ascii.isAlphanumeric(byte) and std.mem.indexOfScalar(u8, "._:-", byte) == null) return false;
+    return true;
+}
 
 fn validHandle(value: []const u8) bool {
     if (value.len == 0 or value.len > 128) return false;
@@ -1459,12 +1469,14 @@ pub const Client = struct {
         if (transfer.request.catalog != null) try transfer.body.ensureTotalCapacity(self.allocator, siwc_catalog.maximum_body_bytes) else if (transfer.request.oauth != null or transfer.request.jwks) try transfer.body.ensureTotalCapacity(self.allocator, oauth_token.max_body_bytes);
         const easy = c.curl_easy_init() orelse return error.CurlInit;
         transfer.easy = easy;
-        transfer.url = if (request.endpoint == .fixture_identity or request.endpoint == .fixture_tls_identity or request.endpoint == .fixture_oauth_token or request.endpoint == .fixture_oss_oauth_token or request.endpoint == .fixture_jwks or request.endpoint == .fixture_siwc_catalog)
+        transfer.url = if (request.endpoint == .browser_fixture_identity)
+            try self.allocator.printSentinel("http://127.0.0.1:{d}{s}", .{ request.fixture_port, request.endpoint.path() }, 0)
+        else if (request.endpoint == .fixture_identity or request.endpoint == .fixture_tls_identity or request.endpoint == .fixture_oauth_token or request.endpoint == .fixture_oss_oauth_token or request.endpoint == .fixture_jwks or request.endpoint == .fixture_siwc_catalog)
             try self.allocator.printSentinel("{s}:{d}{s}", .{ request.endpoint.origin(), request.fixture_port, request.endpoint.path() }, 0)
         else
             try self.allocator.printSentinel("{s}{s}", .{ request.endpoint.origin(), request.endpoint.path() }, 0);
         try setPointer(easy, c.CURLOPT_URL, transfer.url.?.ptr);
-        const protocols: [*:0]const u8 = if (request.endpoint == .fixture_identity or request.endpoint == .fixture_oauth_token or request.endpoint == .fixture_oss_oauth_token or request.endpoint == .fixture_jwks or request.endpoint == .fixture_siwc_catalog) "http" else "https";
+        const protocols: [*:0]const u8 = if (request.endpoint == .fixture_identity or request.endpoint == .browser_fixture_identity or request.endpoint == .fixture_oauth_token or request.endpoint == .fixture_oss_oauth_token or request.endpoint == .fixture_jwks or request.endpoint == .fixture_siwc_catalog) "http" else "https";
         try setPointer(easy, c.CURLOPT_PROTOCOLS_STR, protocols);
         try setPointer(easy, c.CURLOPT_REDIR_PROTOCOLS_STR, "https");
         try setLong(easy, c.CURLOPT_FOLLOWLOCATION, 0);

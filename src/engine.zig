@@ -27,6 +27,7 @@ const lifecycle_source = @import("reliability_lifecycle_source.zig");
 const vault = @import("vault.zig");
 const transport = @import("transport.zig");
 const browser = @import("browser_bridge.zig");
+const browser_grant = @import("browser_grant.zig");
 const browser_attempt = @import("browser_attempt.zig");
 const catalog = @import("catalog.zig");
 const git = @import("integrations/git.zig");
@@ -256,6 +257,8 @@ const Persisted = struct {
     mutation_authority: mutation_authority.Snapshot = .{},
     snapshot_admission: snapshot_admission.Snapshot = .{},
     import_source_authority: []const ImportSourceAuthority = &.{},
+    browser_source_authority: []const BrowserSourceAuthority = &.{},
+    browser_import_authority: []const BrowserImportAuthority = &.{},
     import_forget_epoch: u64 = 0,
     outcome_intents: []const OutcomeIntent = &.{},
     maintenance_growth_bytes: ?usize = null,
@@ -895,6 +898,50 @@ const NativeImportOwnership = struct {
 // fences; restart retains their unresolved outcome credits without adopting or
 // resubmitting the missing completion.
 const ImportSourceAuthority = struct { source_id: []u8, generation: u64 = 1 };
+const BrowserSourceAuthority = struct {
+    source_id: []u8,
+    generation: u64,
+    context: browser.BrowserContext,
+    context_present: bool,
+};
+const BrowserImportOutcome = struct {
+    revision: u64,
+    account_id: []u8,
+    grant_id: []u8,
+    generation: u64,
+};
+const BrowserImportAuthority = struct {
+    request_id: []u8,
+    source_id: []u8,
+    source_generation: u64,
+    adapter: browser.Adapter,
+    origin: []u8,
+    browser_name: []u8,
+    extension_id: []u8,
+    channel: browser.Channel,
+    context: browser.BrowserContext,
+    capsule_digest: [32]u8,
+    outcome: ?BrowserImportOutcome = null,
+};
+const PendingBrowserImport = struct {
+    network_id: u64,
+    mutation_slot: usize,
+    authority: BrowserImportAuthority,
+    capsule_json: []u8,
+    header: browser_grant.ScopedHeader,
+    provider_expires_at: ?i64,
+    custody_expires_at: i64,
+
+    fn deinit(self: *PendingBrowserImport, allocator: std.mem.Allocator) void {
+        self.header.deinit(allocator);
+        std.crypto.secureZero(u8, self.capsule_json);
+        allocator.free(self.capsule_json);
+        freeBrowserImportAuthority(allocator, self.authority);
+        self.* = undefined;
+    }
+};
+const browser_import_capacity = 64;
+const browser_custody_seconds = 3600;
 // Produced only by the supervised native final-check worker after the real
 // peer, selected context, origin proof and qualified executable image checks.
 // The actor never accepts this value from control parameters or persistence.
@@ -1203,6 +1250,116 @@ fn catalogOpaque(bytes: []const u8) ![64]u8 {
     return bytes[0..64].*;
 }
 
+fn browserContextEqual(a: browser.BrowserContext, b: browser.BrowserContext) bool {
+    if (!eql(a.store_id, b.store_id) or !eql(a.first_party_domain, b.first_party_domain) or (a.partition_key == null) != (b.partition_key == null)) return false;
+    if (a.partition_key) |first| {
+        const second = b.partition_key.?;
+        return eql(first.top_level_site, second.top_level_site) and first.has_cross_site_ancestor == second.has_cross_site_ancestor;
+    }
+    return true;
+}
+
+fn copyBrowserContext(allocator: std.mem.Allocator, input: browser.BrowserContext) !browser.BrowserContext {
+    const store_id = try allocator.dupe(u8, input.store_id);
+    errdefer allocator.free(store_id);
+    const first_party = try allocator.dupe(u8, input.first_party_domain);
+    errdefer allocator.free(first_party);
+    var result: browser.BrowserContext = .{ .store_id = store_id, .first_party_domain = first_party };
+    if (input.partition_key) |key| {
+        const top_level = try allocator.dupe(u8, key.top_level_site);
+        result.partition_key = .{ .top_level_site = top_level, .has_cross_site_ancestor = key.has_cross_site_ancestor };
+    }
+    return result;
+}
+
+fn freeBrowserContext(allocator: std.mem.Allocator, input: browser.BrowserContext) void {
+    allocator.free(input.store_id);
+    allocator.free(input.first_party_domain);
+    if (input.partition_key) |key| allocator.free(key.top_level_site);
+}
+
+fn copyBrowserSourceAuthority(allocator: std.mem.Allocator, input: BrowserSourceAuthority) !BrowserSourceAuthority {
+    const source_id = try allocator.dupe(u8, input.source_id);
+    errdefer allocator.free(source_id);
+    const context = try copyBrowserContext(allocator, input.context);
+    return .{ .source_id = source_id, .generation = input.generation, .context = context, .context_present = input.context_present };
+}
+
+fn freeBrowserSourceAuthority(allocator: std.mem.Allocator, input: BrowserSourceAuthority) void {
+    allocator.free(input.source_id);
+    freeBrowserContext(allocator, input.context);
+}
+
+fn copyBrowserImportAuthority(allocator: std.mem.Allocator, input: BrowserImportAuthority) !BrowserImportAuthority {
+    const request_id = try allocator.dupe(u8, input.request_id);
+    errdefer allocator.free(request_id);
+    const source_id = try allocator.dupe(u8, input.source_id);
+    errdefer allocator.free(source_id);
+    const origin = try allocator.dupe(u8, input.origin);
+    errdefer allocator.free(origin);
+    const browser_name = try allocator.dupe(u8, input.browser_name);
+    errdefer allocator.free(browser_name);
+    const extension_id = try allocator.dupe(u8, input.extension_id);
+    errdefer allocator.free(extension_id);
+    const context = try copyBrowserContext(allocator, input.context);
+    errdefer freeBrowserContext(allocator, context);
+    var outcome: ?BrowserImportOutcome = null;
+    if (input.outcome) |value| {
+        const account_id = try allocator.dupe(u8, value.account_id);
+        errdefer allocator.free(account_id);
+        const grant_id = try allocator.dupe(u8, value.grant_id);
+        outcome = .{ .revision = value.revision, .account_id = account_id, .grant_id = grant_id, .generation = value.generation };
+    }
+    return .{ .request_id = request_id, .source_id = source_id, .source_generation = input.source_generation, .adapter = input.adapter, .origin = origin, .browser_name = browser_name, .extension_id = extension_id, .channel = input.channel, .context = context, .capsule_digest = input.capsule_digest, .outcome = outcome };
+}
+
+fn freeBrowserImportAuthority(allocator: std.mem.Allocator, input: BrowserImportAuthority) void {
+    allocator.free(input.request_id);
+    allocator.free(input.source_id);
+    allocator.free(input.origin);
+    allocator.free(input.browser_name);
+    allocator.free(input.extension_id);
+    freeBrowserContext(allocator, input.context);
+    if (input.outcome) |outcome| {
+        allocator.free(outcome.account_id);
+        allocator.free(outcome.grant_id);
+    }
+}
+
+fn cloneBrowserSources(allocator: std.mem.Allocator, inputs: []const BrowserSourceAuthority) !std.ArrayList(BrowserSourceAuthority) {
+    if (inputs.len > browser_import_capacity) return error.InvalidBrowserAuthority;
+    var output: std.ArrayList(BrowserSourceAuthority) = .empty;
+    errdefer {
+        for (output.items) |item| freeBrowserSourceAuthority(allocator, item);
+        output.deinit(allocator);
+    }
+    for (inputs, 0..) |input, index| {
+        if (input.generation == 0) return error.InvalidBrowserAuthority;
+        for (inputs[0..index]) |previous| if (eql(previous.source_id, input.source_id)) return error.InvalidBrowserAuthority;
+        const copied = try copyBrowserSourceAuthority(allocator, input);
+        errdefer freeBrowserSourceAuthority(allocator, copied);
+        try output.append(allocator, copied);
+    }
+    return output;
+}
+
+fn cloneBrowserImports(allocator: std.mem.Allocator, inputs: []const BrowserImportAuthority) !std.ArrayList(BrowserImportAuthority) {
+    if (inputs.len > browser_import_capacity) return error.InvalidBrowserAuthority;
+    var output: std.ArrayList(BrowserImportAuthority) = .empty;
+    errdefer {
+        for (output.items) |item| freeBrowserImportAuthority(allocator, item);
+        output.deinit(allocator);
+    }
+    for (inputs, 0..) |input, index| {
+        if (input.source_generation == 0 or input.request_id.len == 0 or input.request_id.len > 64) return error.InvalidBrowserAuthority;
+        for (inputs[0..index]) |previous| if (eql(previous.request_id, input.request_id)) return error.InvalidBrowserAuthority;
+        const copied = try copyBrowserImportAuthority(allocator, input);
+        errdefer freeBrowserImportAuthority(allocator, copied);
+        try output.append(allocator, copied);
+    }
+    return output;
+}
+
 const StartupCustodyNamespace = storage.OpeningExpectation;
 
 pub const Engine = struct {
@@ -1240,7 +1397,10 @@ pub const Engine = struct {
     installed: std.ArrayList([]const u8) = .empty,
     descriptions: std.ArrayList(SourceDescription) = .empty,
     pending_imports: std.ArrayList(PendingImport) = .empty,
+    pending_browser_imports: std.ArrayList(PendingBrowserImport) = .empty,
     import_sources: std.ArrayList(ImportSourceAuthority) = .empty,
+    browser_sources: std.ArrayList(BrowserSourceAuthority) = .empty,
+    browser_imports: std.ArrayList(BrowserImportAuthority) = .empty,
     import_forget_epoch: u64 = 0,
     native_leases: std.ArrayList(NativeLease) = .empty,
     requests: request_authority.Ledger,
@@ -1308,6 +1468,8 @@ pub const Engine = struct {
     committed_counts: snapshot_admission.Counts = .{},
     observation_credits: std.ArrayList(ObservationCredit) = .empty,
     fixture_identity_submissions: usize = 0,
+    fixture_browser_identity_submissions: usize = 0,
+    fixture_browser_port: u16 = 0,
     fixture_observation_submissions: usize = 0,
     fixture_force_poll: bool = false,
     fixture_hold_enrollment_start: bool = false,
@@ -1508,8 +1670,14 @@ pub const Engine = struct {
         self.descriptions.deinit(self.allocator);
         for (self.pending_imports.items) |*item| item.deinit(self.allocator);
         self.pending_imports.deinit(self.allocator);
+        for (self.pending_browser_imports.items) |*item| item.deinit(self.allocator);
+        self.pending_browser_imports.deinit(self.allocator);
         for (self.import_sources.items) |item| self.allocator.free(item.source_id);
         self.import_sources.deinit(self.allocator);
+        for (self.browser_sources.items) |item| freeBrowserSourceAuthority(self.allocator, item);
+        self.browser_sources.deinit(self.allocator);
+        for (self.browser_imports.items) |item| freeBrowserImportAuthority(self.allocator, item);
+        self.browser_imports.deinit(self.allocator);
         for (self.native_leases.items) |*item| item.deinit(self.allocator);
         self.native_leases.deinit(self.allocator);
         self.requests.deinit();
@@ -3322,6 +3490,8 @@ pub const Engine = struct {
         self.adapter_epochs = parsed.value.adapter_epochs;
         self.import_forget_epoch = parsed.value.import_forget_epoch;
         for (parsed.value.import_source_authority) |authority| try self.import_sources.append(self.allocator, .{ .source_id = try self.allocator.dupe(u8, authority.source_id), .generation = authority.generation });
+        self.browser_sources = try cloneBrowserSources(self.allocator, parsed.value.browser_source_authority);
+        self.browser_imports = try cloneBrowserImports(self.allocator, parsed.value.browser_import_authority);
         const restored_requests = try request_authority.Ledger.fromSnapshot(self.allocator, 4096, parsed.value.request_authority);
         self.requests.deinit();
         self.requests = restored_requests;
@@ -3740,6 +3910,8 @@ pub const Engine = struct {
             .mutation_authority = self.mutations.snapshot(),
             .snapshot_admission = self.admission.snapshot(),
             .import_source_authority = self.import_sources.items,
+            .browser_source_authority = self.browser_sources.items,
+            .browser_import_authority = self.browser_imports.items,
             .import_forget_epoch = self.import_forget_epoch,
             .outcome_intents = self.outcome_intents.items,
             .maintenance_growth_bytes = self.maintenance_growth_bytes,
@@ -3874,6 +4046,16 @@ pub const Engine = struct {
             errdefer self.allocator.free(copied);
             try import_sources.append(self.allocator, .{ .source_id = copied, .generation = authority.generation });
         }
+        var browser_sources = try cloneBrowserSources(self.allocator, parsed.value.browser_source_authority);
+        errdefer if (!ownership_transferred) {
+            for (browser_sources.items) |item| freeBrowserSourceAuthority(self.allocator, item);
+            browser_sources.deinit(self.allocator);
+        };
+        var browser_imports = try cloneBrowserImports(self.allocator, parsed.value.browser_import_authority);
+        errdefer if (!ownership_transferred) {
+            for (browser_imports.items) |item| freeBrowserImportAuthority(self.allocator, item);
+            browser_imports.deinit(self.allocator);
+        };
         var outcome_intents: std.ArrayList(OutcomeIntent) = .empty;
         errdefer if (!ownership_transferred) {
             for (outcome_intents.items) |intent| freeIntent(self.allocator, intent);
@@ -3916,6 +4098,12 @@ pub const Engine = struct {
         for (self.import_sources.items) |authority| self.allocator.free(authority.source_id);
         self.import_sources.deinit(self.allocator);
         self.import_sources = import_sources;
+        for (self.browser_sources.items) |item| freeBrowserSourceAuthority(self.allocator, item);
+        self.browser_sources.deinit(self.allocator);
+        self.browser_sources = browser_sources;
+        for (self.browser_imports.items) |item| freeBrowserImportAuthority(self.allocator, item);
+        self.browser_imports.deinit(self.allocator);
+        self.browser_imports = browser_imports;
         self.import_forget_epoch = parsed.value.import_forget_epoch;
         if (self.lifecycle_measurements) |measurements| self.allocator.destroy(measurements);
         self.lifecycle_measurements = restored_measurements;
@@ -7544,6 +7732,7 @@ pub const Engine = struct {
             .operation_id = input.operation_id.?,
             .expected_revision = input.expected_revision orelse return error.ExpectedRevisionRequired,
             .expected_generation = if (eql(method, "browser.disconnect")) input.expected_generation else null,
+            .context = if (input.method == .connect) input.source_context else null,
         }, .{});
         defer allocator.free(canonical);
         return browser_attempt.fingerprint(self.root_key, canonical);
@@ -7554,12 +7743,44 @@ pub const Engine = struct {
         return null;
     }
 
+    fn recordBrowserSource(self: *Engine, input: browser.Validated, generation: u64) !void {
+        for (self.browser_sources.items) |*authority| if (eql(authority.source_id, input.source_id)) {
+            authority.generation = generation;
+            if (input.source_context) |context| {
+                const copied = try copyBrowserContext(self.allocator, context);
+                freeBrowserContext(self.allocator, authority.context);
+                authority.context = copied;
+                authority.context_present = true;
+            }
+            return;
+        };
+        if (self.browser_sources.items.len >= browser_import_capacity) return error.ServiceBusy;
+        const empty: browser.BrowserContext = .{ .store_id = "" };
+        const authority: BrowserSourceAuthority = .{ .source_id = @constCast(input.source_id), .generation = generation, .context = @constCast(input.source_context orelse empty), .context_present = input.source_context != null };
+        const copied = try copyBrowserSourceAuthority(self.allocator, authority);
+        errdefer freeBrowserSourceAuthority(self.allocator, copied);
+        try self.browser_sources.append(self.allocator, copied);
+    }
+
+    fn advanceBrowserSourceGeneration(self: *Engine, source_id: []const u8, generation: u64) void {
+        for (self.browser_sources.items) |*authority| if (eql(authority.source_id, source_id)) authority.generation = generation;
+    }
+
     const BrowserConnectResult = struct {
         accepted: bool = true,
         source_id: []const u8,
         operation_id: []const u8,
         generation: []const u8,
         revision: []const u8,
+    };
+    const BrowserImportResult = struct {
+        accepted: bool = true,
+        source_id: []const u8,
+        operation_id: []const u8,
+        revision: []const u8,
+        account_id: []const u8,
+        grant_id: []const u8,
+        grant_generation: []const u8,
     };
 
     fn browserConnectOutcome(self: *Engine, allocator: std.mem.Allocator, input: browser.Validated) ![]u8 {
@@ -7637,6 +7858,7 @@ pub const Engine = struct {
             try self.disconnectImportSource(input.source_id);
         }
         const generation = try self.importSourceGeneration(input.source_id);
+        try self.recordBrowserSource(input, generation);
         const generation_text = try std.fmt.allocPrint(allocator, "{d}", .{generation});
         defer allocator.free(generation_text);
         const revision_text = try std.fmt.allocPrint(allocator, "{d}", .{try std.math.add(u64, self.revision, 1)});
@@ -7651,6 +7873,199 @@ pub const Engine = struct {
         // The executeBrowser owner restores committed state on every failure.
         try self.persist(changes.items);
         return reply;
+    }
+
+    fn browserIdentityEndpoint(adapter: browser.Adapter) !transport.Endpoint {
+        return switch (adapter) {
+            .fixture => .browser_fixture_identity,
+            .github => .github_identity,
+            .codex => .codex_identity,
+            .claude => error.NeedsProviderAdapterProof,
+        };
+    }
+
+    fn browserImportOperation(self: *const Engine, request_id: []const u8) [64]u8 {
+        var namespace: [32]u8 = undefined;
+        std.crypto.auth.hmac.sha2.HmacSha256.create(&namespace, "omux.browser-import.operation.v1", &self.root_key);
+        defer std.crypto.secureZero(u8, &namespace);
+        var digest: [32]u8 = undefined;
+        std.crypto.auth.hmac.sha2.HmacSha256.create(&digest, request_id, &namespace);
+        return std.fmt.bytesToHex(digest, .lower);
+    }
+
+    fn browserImportSame(a: BrowserImportAuthority, b: BrowserImportAuthority) bool {
+        return eql(a.request_id, b.request_id) and eql(a.source_id, b.source_id) and a.source_generation == b.source_generation and
+            a.adapter == b.adapter and eql(a.origin, b.origin) and eql(a.browser_name, b.browser_name) and
+            eql(a.extension_id, b.extension_id) and a.channel == b.channel and browserContextEqual(a.context, b.context) and
+            std.crypto.timing_safe.eql([32]u8, a.capsule_digest, b.capsule_digest);
+    }
+
+    fn browserImportIntent(self: *const Engine, allocator: std.mem.Allocator, authority: BrowserImportAuthority) ![32]u8 {
+        const canonical = try std.json.Stringify.valueAlloc(allocator, .{ .method = "browser.importGrant", .authority = authority }, .{});
+        defer allocator.free(canonical);
+        return browser_attempt.fingerprint(self.root_key, canonical);
+    }
+
+    fn browserInputAuthority(self: *const Engine, input: browser.Validated, digest: [32]u8) !BrowserImportAuthority {
+        return .{
+            .request_id = @constCast(input.id),
+            .source_id = @constCast(input.source_id),
+            .source_generation = self.currentBrowserGeneration(input.source_id) orelse return error.GenerationConflict,
+            .adapter = input.adapter,
+            .origin = @constCast(input.origin),
+            .browser_name = @constCast(input.provenance.browser),
+            .extension_id = @constCast(input.provenance.extension_id),
+            .channel = input.provenance.channel,
+            .context = @constCast(input.capsule_context.?),
+            .capsule_digest = digest,
+        };
+    }
+
+    fn makePendingBrowserImport(self: *Engine, input: browser.Validated, capsule_json: []u8, digest: [32]u8, mutation_slot: usize) !PendingBrowserImport {
+        const endpoint = try browserIdentityEndpoint(input.adapter);
+        const declaration = browser.policy(input.adapter);
+        const source_context = input.capsule_context.?;
+        const custody_expires_at = if (input.expires_at) |expiry| @min(self.now() +| browser_custody_seconds, expiry) else self.now() +| browser_custody_seconds;
+        const authority = try copyBrowserImportAuthority(self.allocator, try self.browserInputAuthority(input, digest));
+        errdefer freeBrowserImportAuthority(self.allocator, authority);
+        const rules = try self.allocator.alloc(browser_grant.CookieRule, declaration.cookies.len);
+        defer self.allocator.free(rules);
+        for (declaration.cookies, 0..) |rule, index| rules[index] = .{ .name = rule.name, .domain = rule.domain, .path = rule.path, .host_only = rule.host_only };
+        const manifest: browser_grant.Manifest = .{
+            .host = endpoint.host(),
+            .audience = endpoint.origin(),
+            .allowed_cookies = rules,
+            .purpose = .identity_observation,
+            .exportability = .reusable,
+            .partition = switch (declaration.partition) { .unpartitioned => .unpartitioned, .origin => .origin },
+            .firefox_first_party_domain = declaration.firefox_first_party_domain,
+        };
+        const grant_context: browser_grant.Context = .{
+            .host = endpoint.host(),
+            .request_path = endpoint.path(),
+            .store_id = source_context.store_id,
+            .partition_key = if (source_context.partition_key) |key| .{ .top_level_site = key.top_level_site, .has_cross_site_ancestor = key.has_cross_site_ancestor } else null,
+            .first_party_domain = if (source_context.first_party_domain.len == 0) null else source_context.first_party_domain,
+            .now_unix = self.now(),
+            .custody_until_unix = custody_expires_at,
+        };
+        const capsule = input.capsule.?;
+        const cookie_values = capsule.object.get("cookies").?.array.items;
+        const cookies = try self.allocator.alloc(browser_grant.Cookie, cookie_values.len);
+        defer self.allocator.free(cookies);
+        for (cookie_values, 0..) |value, index| {
+            const expiration = value.object.get("expirationDate");
+            const expires_unix: ?i64 = if (expiration) |expiry| blk: {
+                const number = switch (expiry) { .integer => @as(f64, @floatFromInt(expiry.integer)), .float => expiry.float, else => return error.InvalidCapsule };
+                if (number > @as(f64, @floatFromInt(std.math.maxInt(i64)))) return error.InvalidCapsule;
+                break :blk @intFromFloat(@floor(number));
+            } else null;
+            cookies[index] = .{
+                .name = value.object.get("name").?.string,
+                .value = value.object.get("value").?.string,
+                .domain = value.object.get("domain").?.string,
+                .path = value.object.get("path").?.string,
+                .host_only = value.object.get("hostOnly").?.bool,
+                .secure = value.object.get("secure").?.bool,
+                .http_only = value.object.get("httpOnly").?.bool,
+                .same_site = std.meta.stringToEnum(browser_grant.SameSite, value.object.get("sameSite").?.string) orelse return error.InvalidCapsule,
+                .store_id = value.object.get("storeId").?.string,
+                .partition_key = if (value.object.get("partitionKey")) |key| .{ .top_level_site = key.object.get("topLevelSite").?.string, .has_cross_site_ancestor = if (key.object.get("hasCrossSiteAncestor")) |ancestor| ancestor.bool else null } else null,
+                .first_party_domain = if (value.object.get("firstPartyDomain")) |domain| domain.string else null,
+                .expires_unix = expires_unix,
+            };
+        }
+        var header = try browser_grant.buildScopedCookieHeader(self.allocator, manifest, grant_context, cookies);
+        errdefer header.deinit(self.allocator);
+        header.host = endpoint.host();
+        header.request_path = endpoint.path();
+        header.audience = endpoint.origin();
+        header.store_id = authority.context.store_id;
+        header.first_party_domain = if (authority.context.first_party_domain.len == 0) null else authority.context.first_party_domain;
+        header.partition_key = if (authority.context.partition_key) |key| .{ .top_level_site = key.top_level_site, .has_cross_site_ancestor = key.has_cross_site_ancestor } else null;
+        return .{ .network_id = 0, .mutation_slot = mutation_slot, .authority = authority, .capsule_json = capsule_json, .header = header, .provider_expires_at = input.expires_at, .custody_expires_at = custody_expires_at };
+    }
+
+    fn submitBrowserIdentity(self: *Engine, pending: PendingBrowserImport) !u64 {
+        const operation = self.browserImportOperation(pending.authority.request_id);
+        if (builtin.is_test) self.fixture_browser_identity_submissions += 1;
+        return self.network.?.fetchIdentity(.{
+            .endpoint = try browserIdentityEndpoint(pending.authority.adapter),
+            .account_id = &operation,
+            .grant_id = &operation,
+            .browser_authorization = pending.header,
+            .fixture_port = if (builtin.is_test) self.fixture_browser_port else 0,
+        });
+    }
+
+    fn queueBrowserImport(self: *Engine, allocator: std.mem.Allocator, input: browser.Validated, fixture_hold: bool) ![]u8 {
+        if (fixture_hold and !builtin.is_test) return error.TestOnly;
+        const capsule_json = try std.json.Stringify.valueAlloc(self.allocator, input.capsule.?);
+        var capsule_owned = true;
+        defer if (capsule_owned) {
+            std.crypto.secureZero(u8, capsule_json);
+            self.allocator.free(capsule_json);
+        };
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(capsule_json, &digest, .{});
+        const candidate = try self.browserInputAuthority(input, digest);
+        const fingerprint = try self.browserImportIntent(allocator, candidate);
+        const operation = self.browserImportOperation(input.id);
+        var found = false;
+        for (self.browser_imports.items) |authority| if (eql(authority.request_id, input.id)) {
+            found = true;
+            var original = candidate;
+            original.source_generation = authority.source_generation;
+            if (!browserImportSame(authority, original)) return error.OperationIdConflict;
+        };
+        const record = try self.mutations.lookup(&operation);
+        if (found != (record != null)) return error.InvalidBrowserAuthority;
+        if (record) |existing| {
+            switch (existing.state) {
+                .completed => {
+                    const parsed = try std.json.parseFromSlice(BrowserImportResult, self.allocator, existing.result[0..existing.result_len], .{});
+                    defer parsed.deinit();
+                    return std.json.Stringify.valueAlloc(allocator, .{ .version = 1, .id = input.id, .result = parsed.value }, .{});
+                },
+                .started, .indeterminate => return error.OperationIndeterminate,
+            }
+        }
+        const generation = self.currentBrowserGeneration(input.source_id) orelse return error.SourceUnauthorized;
+        var context_valid = false;
+        for (self.browser_sources.items) |authority| if (eql(authority.source_id, input.source_id) and authority.generation == generation and authority.context_present and browserContextEqual(authority.context, input.capsule_context.?)) {
+            context_valid = true;
+            break;
+        };
+        if (!context_valid) return error.BrowserContextMismatch;
+        var authorized = false;
+        const timestamp = self.now();
+        for (self.state.sources.items) |source| if (eql(source.id, input.source_id) and source.kind == .browser and source.status == .connected and eql(source.provider, @tagName(input.adapter)) and source.authorized_at <= timestamp and (source.authorized_until == null or source.authorized_until.? > timestamp)) {
+            authorized = true;
+            break;
+        };
+        if (!authorized) return error.SourceUnauthorized;
+        if (self.pending_browser_imports.items.len >= 16 or self.browser_imports.items.len >= browser_import_capacity) return error.ServiceBusy;
+        const slot = switch (try self.mutations.begin(&operation, "browser.importGrant", fingerprint, self.revision, self.revision, .external)) {
+            .execute => |index| index,
+            .replay, .indeterminate => return error.InvalidBrowserAuthority,
+        };
+        var pending = try self.makePendingBrowserImport(input, capsule_json, digest, slot);
+        capsule_owned = false;
+        var pending_owned = true;
+        errdefer if (pending_owned) pending.deinit(self.allocator);
+        try self.pending_browser_imports.ensureUnusedCapacity(self.allocator, 1);
+        try self.browser_imports.ensureUnusedCapacity(self.allocator, 1);
+        const retained = try copyBrowserImportAuthority(self.allocator, pending.authority);
+        errdefer freeBrowserImportAuthority(self.allocator, retained);
+        try self.browser_imports.append(self.allocator, retained);
+        _ = try self.snapshotUsage();
+        // Original identity, canonical authority, context and capsule digest are
+        // durable before any authenticated provider read can be issued.
+        try self.persist(&.{});
+        pending.network_id = if (fixture_hold) 0 else try self.submitBrowserIdentity(pending);
+        self.pending_browser_imports.appendAssumeCapacity(pending);
+        pending_owned = false;
+        return error.OperationIndeterminate;
     }
 
     fn handleBrowser(self: *Engine, allocator: std.mem.Allocator, input: browser.Validated) ![]u8 {
@@ -7681,7 +8096,8 @@ pub const Engine = struct {
                 _ = try self.connectImportSource(.{ .id = input.source_id, .kind = .browser, .provider = @tagName(input.adapter), .label = context_label, .authorized_at = self.now() });
                 // Bind future diagnostic ingress IDs to this explicit source
                 // authorization generation, including the first connection.
-                _ = try self.importSourceGeneration(input.source_id);
+                const generation = try self.importSourceGeneration(input.source_id);
+                try self.recordBrowserSource(input, generation);
                 try self.persist(&.{});
             },
             .disconnect => {
@@ -7699,6 +8115,7 @@ pub const Engine = struct {
                 };
                 if (exists) {
                     try self.disconnectImportSource(input.source_id);
+                    try self.recordBrowserSource(input, self.currentBrowserGeneration(input.source_id).?);
                     try self.persist(changes.items);
                 }
             },
@@ -7715,9 +8132,109 @@ pub const Engine = struct {
                 };
                 if (!found) return error.NotFound;
             },
-            .import_grant, .observation => return error.NeedsProviderAdapterProof,
+            .import_grant => return self.queueBrowserImport(allocator, input, false),
+            .observation => return error.NeedsProviderAdapterProof,
         }
         return std.json.Stringify.valueAlloc(allocator, .{ .version = 1, .id = input.id, .result = .{ .accepted = true, .revision = self.revision, .source_id = input.source_id } }, .{});
+    }
+
+    fn finishBrowserImport(self: *Engine, pending: PendingBrowserImport, completion: transport.Completion) !void {
+        if (completion.id != pending.network_id) return error.ImportSuperseded;
+        const record = self.mutations.snapshot().records[pending.mutation_slot];
+        if (record.state != .started or record.kind != .external or !eql(record.method[0..record.method_len], "browser.importGrant")) return error.ImportSuperseded;
+        const generation = self.currentBrowserGeneration(pending.authority.source_id) orelse return error.SourceUnauthorized;
+        if (generation != pending.authority.source_generation) return error.SourceUnauthorized;
+        var context_valid = false;
+        for (self.browser_sources.items) |authority| if (eql(authority.source_id, pending.authority.source_id) and authority.generation == generation and authority.context_present and browserContextEqual(authority.context, pending.authority.context)) {
+            context_valid = true;
+            break;
+        };
+        if (!context_valid) return error.BrowserContextMismatch;
+        var authorized = false;
+        const timestamp = self.now();
+        for (self.state.sources.items) |source| if (eql(source.id, pending.authority.source_id) and source.kind == .browser and source.status == .connected and eql(source.provider, @tagName(pending.authority.adapter)) and source.authorized_at <= timestamp and (source.authorized_until == null or source.authorized_until.? > timestamp)) {
+            authorized = true;
+            break;
+        };
+        if (!authorized) return error.SourceUnauthorized;
+        if (pending.provider_expires_at) |expiry| if (expiry <= timestamp) return error.ExpiredCredential;
+        if (pending.custody_expires_at <= timestamp) return error.InvalidCustodyLease;
+        const response = switch (completion.result) {
+            .response => |value| value,
+            .failure => return error.ProviderUnavailable,
+        };
+        var arena = std.heap.ArenaAllocator.init(self.allocator);
+        defer arena.deinit();
+        const scratch = arena.allocator();
+        const Proof = struct { subject: []const u8, tenant: []const u8, issuer: []const u8, kind: []const u8 };
+        const proof: Proof = switch (pending.authority.adapter) {
+            .fixture, .github => blk: {
+                const parsed = try response.githubIdentity(scratch);
+                break :blk .{ .subject = try std.fmt.allocPrint(scratch, "{d}", .{parsed.value.id}), .tenant = "", .issuer = pending.authority.origin, .kind = parsed.value.type };
+            },
+            .codex => blk: {
+                const parsed = try response.codexIdentity(scratch);
+                break :blk .{ .subject = parsed.value.user_id, .tenant = parsed.value.account_id, .issuer = pending.authority.origin, .kind = parsed.value.plan_type };
+            },
+            .claude => return error.NeedsProviderAdapterProof,
+        };
+        const identity: domain.Identity = .{ .provider = @tagName(pending.authority.adapter), .issuer = proof.issuer, .subject = proof.subject, .tenant = proof.tenant, .verified = true };
+        const opaque_id = try self.identifier();
+        const enrollment = try self.state.enroll(.{ .account_id = &opaque_id, .source_id = pending.authority.source_id, .identity = identity, .label = "Browser account", .account_type = proof.kind }, timestamp);
+        if (enrollment.status == .quarantined or enrollment.status == .tombstoned) return error.IdentityNotAdmitted;
+        const account_id = enrollment.account_id orelse return error.IdentityNotAdmitted;
+        const random_grant = try self.identifier();
+        var grant_id: []const u8 = &random_grant;
+        for (self.state.grants.items) |grant| if (eql(grant.account_id, account_id) and eql(grant.source_id, pending.authority.source_id) and grant.credential_kind == .cookie_session and eql(grant.audience, proof.issuer)) {
+            grant_id = grant.id;
+            break;
+        };
+        const owned_grant = try self.allocator.dupe(u8, grant_id);
+        var owned_account: ?[]u8 = null;
+        var outcome_owned = false;
+        errdefer if (!outcome_owned) {
+            if (owned_account) |value| self.allocator.free(value);
+            self.allocator.free(owned_grant);
+        };
+        const grant_generation = try self.db.?.nextGeneration(account_id, owned_grant);
+        try self.retireObservationCredits(null, null, owned_grant);
+        _ = try self.state.addGrant(.{
+            .id = owned_grant,
+            .account_id = account_id,
+            .source_id = pending.authority.source_id,
+            .credential_kind = .cookie_session,
+            .ownership = .external,
+            .purposes = &.{.account_read},
+            .audience = proof.issuer,
+            .provider_expires_at = pending.provider_expires_at,
+            .custody_expires_at = pending.custody_expires_at,
+            .generation = grant_generation,
+        });
+        owned_account = try self.allocator.dupe(u8, account_id);
+        const outcome_revision = try std.math.add(u64, self.revision, 1);
+        const revision_text = try std.fmt.allocPrint(self.allocator, "{d}", .{outcome_revision});
+        defer self.allocator.free(revision_text);
+        const generation_text = try std.fmt.allocPrint(self.allocator, "{d}", .{grant_generation});
+        defer self.allocator.free(generation_text);
+        const result: BrowserImportResult = .{ .source_id = pending.authority.source_id, .operation_id = pending.authority.request_id, .revision = revision_text, .account_id = owned_account.?, .grant_id = owned_grant, .grant_generation = generation_text };
+        const cached = try std.json.Stringify.valueAlloc(self.allocator, result, .{});
+        defer self.allocator.free(cached);
+        try self.mutations.complete(pending.mutation_slot, cached);
+        var authority_found = false;
+        for (self.browser_imports.items) |*authority| if (eql(authority.request_id, pending.authority.request_id)) {
+            if (authority_found or authority.outcome != null) return error.InvalidBrowserAuthority;
+            authority.outcome = .{ .revision = outcome_revision, .account_id = owned_account.?, .grant_id = owned_grant, .generation = grant_generation };
+            authority_found = true;
+            outcome_owned = true;
+        };
+        if (!authority_found) return error.InvalidBrowserAuthority;
+        // Verified lineage, context/expiry, redacted outcome and encrypted browser
+        // capsule join one writer transaction. Cookie bytes never become Bearer.
+        try self.persist(&.{.{ .put = .{
+            .context = .{ .key_id = self.root_id.?, .account_id = owned_account.?, .grant_id = owned_grant, .generation = grant_generation, .purpose = "account_read", .scope = proof.issuer },
+            .plaintext = pending.capsule_json,
+            .renewal_owner = .external,
+        } }});
     }
 
     fn importSourceGeneration(self: *Engine, source_id: []const u8) !u64 {
@@ -7814,6 +8331,7 @@ pub const Engine = struct {
         for (self.import_sources.items) |*authority| if (eql(authority.source_id, source_id)) {
             if (authority.generation == std.math.maxInt(u64)) return error.GenerationConflict;
             authority.generation += 1;
+            self.advanceBrowserSourceGeneration(source_id, authority.generation);
             try self.retireObservationCredits(source_id, null, null);
             for (self.pending_imports.items) |pending| if (eql(pending.source_id, source_id)) try self.failImportJob(pending);
             const job_id = try std.fmt.allocPrint(self.allocator, "reconcile-{s}", .{source_id});
@@ -8516,6 +9034,19 @@ pub const Engine = struct {
         while (client.poll()) |value| {
             var completion = value;
             defer completion.deinit(self.allocator);
+            var browser_index: ?usize = null;
+            for (self.pending_browser_imports.items, 0..) |pending, i| if (pending.network_id == completion.id) {
+                browser_index = i;
+                break;
+            };
+            if (browser_index) |i| {
+                var pending = self.pending_browser_imports.orderedRemove(i);
+                defer pending.deinit(self.allocator);
+                self.finishBrowserImport(pending, completion) catch {
+                    try self.restoreCommitted();
+                };
+                continue;
+            }
             var index: ?usize = null;
             for (self.pending_imports.items, 0..) |pending, i| if (pending.network_id == completion.id) {
                 index = i;
@@ -17870,4 +18401,214 @@ test "paired renewal accounting constructor rejects unrelated aggregate advance 
     try std.testing.expectEqual(@as(i64, 0), control.get(value, "token_count").?.integer);
     try std.testing.expectEqual(@as(i64, 0), control.get(value, "key_count").?.integer);
     try std.testing.expect(try control.boolean(value, "external_retained", false));
+}
+
+fn browserTestImportPayload(allocator: std.mem.Allocator, current: *Engine, request_id: []const u8, store_id: []const u8, secret: []const u8) ![]u8 {
+    const now = current.now();
+    return std.fmt.allocPrint(allocator,
+        "{{\"version\":1,\"id\":\"{s}\",\"method\":\"browser.importGrant\",\"params\":{{\"provenance\":{{\"channel\":\"release\",\"browser\":\"firefox\",\"extensionId\":\"omux@xoxd.ai\"}},\"sourceId\":\"source-1\",\"adapter\":\"fixture\",\"origin\":\"https://fixture.invalid\",\"capsule\":{{\"kind\":\"browser_session\",\"purpose\":\"identity_observation\",\"audience\":\"https://fixture.invalid\",\"renewalAuthority\":\"external\",\"browserBound\":false,\"capturedAt\":{d},\"expiresAt\":{d},\"context\":{{\"storeId\":\"{s}\"}},\"cookies\":[{{\"name\":\"omux_fixture_session\",\"value\":\"{s}\",\"domain\":\"fixture.invalid\",\"path\":\"/\",\"secure\":true,\"httpOnly\":true,\"hostOnly\":true,\"session\":false,\"sameSite\":\"strict\",\"storeId\":\"{s}\",\"expirationDate\":{d}}}],\"storage\":[]}}}}}}",
+        .{ request_id, now, now + 1000, store_id, secret, store_id, now + 1000 });
+}
+
+fn browserTestConnect(current: *Engine, store_id: []const u8) !void {
+    const payload = try std.fmt.allocPrint(current.allocator,
+        "{{\"version\":1,\"id\":\"connect-{s}\",\"method\":\"browser.connect\",\"params\":{{\"sourceId\":\"source-1\",\"adapter\":\"fixture\",\"origin\":\"https://fixture.invalid\",\"provenance\":{{\"channel\":\"release\",\"browser\":\"firefox\",\"extensionId\":\"omux@xoxd.ai\"}},\"operationId\":\"connect-operation-{s}\",\"expectedRevision\":\"{d}\",\"context\":{{\"storeId\":\"{s}\"}}}}}}",
+        .{ store_id, store_id, current.revision, store_id });
+    defer current.allocator.free(payload);
+    var decoded = try browser.decodeRequest(current.allocator, payload, true, current.now());
+    defer decoded.deinit();
+    const reply = try current.handleBrowser(current.allocator, decoded.validated);
+    defer current.allocator.free(reply);
+}
+
+fn browserTestDisconnect(current: *Engine, generation: u64) !void {
+    const payload = try std.fmt.allocPrint(current.allocator,
+        "{{\"version\":1,\"id\":\"disconnect-{d}\",\"method\":\"browser.disconnect\",\"params\":{{\"sourceId\":\"source-1\",\"adapter\":\"fixture\",\"origin\":\"https://fixture.invalid\",\"provenance\":{{\"channel\":\"release\",\"browser\":\"firefox\",\"extensionId\":\"omux@xoxd.ai\"}},\"operationId\":\"disconnect-operation-{d}\",\"expectedRevision\":\"{d}\",\"expectedGeneration\":\"{d}\"}}}}",
+        .{ generation, generation, current.revision, generation });
+    defer current.allocator.free(payload);
+    var decoded = try browser.decodeRequest(current.allocator, payload, true, current.now());
+    defer decoded.deinit();
+    const reply = try current.handleBrowser(current.allocator, decoded.validated);
+    defer current.allocator.free(reply);
+}
+
+fn browserTestStart(current: *Engine, payload: []const u8) !void {
+    var decoded = try browser.decodeRequest(current.allocator, payload, true, current.now());
+    defer decoded.deinit();
+    try std.testing.expectError(error.OperationIndeterminate, current.queueBrowserImport(current.allocator, decoded.validated, true));
+}
+
+fn browserTestReplay(current: *Engine, payload: []const u8) ![]u8 {
+    var decoded = try browser.decodeRequest(current.allocator, payload, true, current.now());
+    defer decoded.deinit();
+    return current.queueBrowserImport(current.allocator, decoded.validated, true);
+}
+
+fn browserTestFinish(current: *Engine, subject: u64) !void {
+    var pending = current.pending_browser_imports.orderedRemove(0);
+    defer pending.deinit(current.allocator);
+    const body = try std.fmt.allocPrint(current.allocator, "{{\"id\":{d},\"login\":\"synthetic-user\",\"type\":\"User\"}}", .{subject});
+    var completion: transport.Completion = .{ .id = pending.network_id, .result = .{ .response = .{ .status = 200, .body = body, .streaming = false } } };
+    defer completion.deinit(current.allocator);
+    try current.finishBrowserImport(pending, completion);
+}
+
+test "browser verified enrollment deduplicates and replays only redacted outcomes with encrypted context" {
+    const allocator = std.testing.allocator;
+    var directory = std.testing.tmpDir(.{});
+    defer directory.cleanup();
+    try std.testing.expectEqual(@as(c_int, 0), std.c.fchmodat(directory.dir.handle, ".", 0o700, 0));
+    const path = try directory.dir.realPathFileAlloc(std.testing.io, ".", allocator);
+    defer allocator.free(path);
+    const current = try Engine.openWithKey(std.testing.io, allocator, path, @splat(0x42));
+    defer current.deinit();
+    try browserTestConnect(current, "firefox-container-1");
+    try std.testing.expectEqual(@as(u64, 1), current.browser_sources.items[0].generation);
+    try std.testing.expectEqualStrings("firefox-container-1", current.browser_sources.items[0].context.store_id);
+    try std.testing.expect(current.browser_sources.items[0].context_present);
+    const first = try browserTestImportPayload(allocator, current, "import-1", "firefox-container-1", "synthetic-cookie-one");
+    defer allocator.free(first);
+    try browserTestStart(current, first);
+    try std.testing.expectEqual(@as(usize, 1), current.browser_imports.items.len);
+    try std.testing.expect(current.browser_imports.items[0].outcome == null);
+    try std.testing.expectEqual(@as(usize, 1), current.pending_browser_imports.items.len);
+    const pending = current.pending_browser_imports.items[0];
+    try std.testing.expectEqual(transport.Endpoint.browser_fixture_identity, try browserIdentityEndpoint(pending.authority.adapter));
+    const operation = current.browserImportOperation("import-1");
+    try (transport.Request{ .endpoint = .browser_fixture_identity, .account_id = &operation, .grant_id = &operation, .browser_authorization = pending.header, .fixture_port = 1 }).validate();
+    try browserTestFinish(current, 42);
+    try std.testing.expectEqual(@as(usize, 1), current.state.accounts.items.len);
+    try std.testing.expectEqual(@as(usize, 1), current.state.grants.items.len);
+    const grant = current.state.grants.items[0];
+    try std.testing.expectEqual(domain.CredentialKind.cookie_session, grant.credential_kind);
+    try std.testing.expectEqual(domain.RenewalOwnership.external, grant.ownership);
+    try std.testing.expectEqual(@as(usize, 1), grant.purposes.len);
+    try std.testing.expectEqual(domain.Purpose.account_read, grant.purposes[0]);
+    try std.testing.expect(grant.custody_expires_at != null);
+    const custody_status = (try current.db.?.readGrantStatus(grant.account_id, grant.id)).?;
+    try std.testing.expectEqual(storage.RenewalOwner.external, custody_status.renewal_owner);
+    var stored = try current.db.?.loadGrant(.{ .key_id = current.root_id.?, .account_id = grant.account_id, .grant_id = grant.id, .generation = grant.generation, .purpose = "account_read", .scope = grant.audience });
+    defer stored.deinit();
+    try std.testing.expect(std.mem.indexOf(u8, stored.bytes, "synthetic-cookie-one") != null);
+    try std.testing.expect(std.mem.indexOf(u8, stored.bytes, "\"storeId\":\"firefox-container-1\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, stored.bytes, "access_token") == null);
+    const snapshot = try std.json.Stringify.valueAlloc(allocator, current.persisted(), .{});
+    defer allocator.free(snapshot);
+    try std.testing.expect(std.mem.indexOf(u8, snapshot, "synthetic-cookie-one") == null);
+    const replay = try browserTestReplay(current, first);
+    defer allocator.free(replay);
+    try std.testing.expect(std.mem.indexOf(u8, replay, "synthetic-cookie-one") == null);
+    try std.testing.expect(std.mem.indexOf(u8, replay, "synthetic-user") == null);
+    try std.testing.expect(std.mem.indexOf(u8, replay, "\"accepted\":true") != null);
+    try std.testing.expectEqual(@as(usize, 1), current.state.accounts.items.len);
+    const second = try browserTestImportPayload(allocator, current, "import-2", "firefox-container-1", "synthetic-cookie-one");
+    defer allocator.free(second);
+    try browserTestStart(current, second);
+    try browserTestFinish(current, 42);
+    try std.testing.expectEqual(@as(usize, 1), current.state.accounts.items.len);
+    try std.testing.expectEqual(@as(usize, 1), current.state.grants.items.len);
+    try std.testing.expectEqual(@as(u64, 2), current.state.grants.items[0].generation);
+    const conflicting = try browserTestImportPayload(allocator, current, "import-2", "firefox-container-1", "synthetic-cookie-two");
+    defer allocator.free(conflicting);
+    var decoded = try browser.decodeRequest(allocator, conflicting, true, current.now());
+    defer decoded.deinit();
+    try std.testing.expectError(error.OperationIdConflict, current.queueBrowserImport(allocator, decoded.validated, true));
+    try std.testing.expectEqual(@as(usize, 0), current.pending_browser_imports.items.len);
+}
+
+test "browser import rejects wrong source context before durable work or provider IO" {
+    const allocator = std.testing.allocator;
+    var directory = std.testing.tmpDir(.{});
+    defer directory.cleanup();
+    try std.testing.expectEqual(@as(c_int, 0), std.c.fchmodat(directory.dir.handle, ".", 0o700, 0));
+    const path = try directory.dir.realPathFileAlloc(std.testing.io, ".", allocator);
+    defer allocator.free(path);
+    const current = try Engine.openWithKey(std.testing.io, allocator, path, @splat(0x43));
+    defer current.deinit();
+    try browserTestConnect(current, "store-one");
+    const payload = try browserTestImportPayload(allocator, current, "wrong-context", "store-two", "synthetic-cookie");
+    defer allocator.free(payload);
+    var decoded = try browser.decodeRequest(allocator, payload, true, current.now());
+    defer decoded.deinit();
+    try std.testing.expectError(error.BrowserContextMismatch, current.queueBrowserImport(allocator, decoded.validated, true));
+    try std.testing.expectEqual(@as(usize, 0), current.browser_imports.items.len);
+    try std.testing.expectEqual(@as(usize, 0), current.pending_browser_imports.items.len);
+    try std.testing.expectEqual(@as(usize, 0), current.mutations.snapshot().records.len);
+    try std.testing.expectEqual(@as(usize, 0), current.fixture_browser_identity_submissions);
+}
+
+test "browser pending import is indeterminate after restart and completed replay needs no capsule worker" {
+    const allocator = std.testing.allocator;
+    var directory = std.testing.tmpDir(.{});
+    defer directory.cleanup();
+    try std.testing.expectEqual(@as(c_int, 0), std.c.fchmodat(directory.dir.handle, ".", 0o700, 0));
+    const path = try directory.dir.realPathFileAlloc(std.testing.io, ".", allocator);
+    defer allocator.free(path);
+    const key: envelope.Key = @splat(0x44);
+    var current = try Engine.openWithKey(std.testing.io, allocator, path, key);
+    try browserTestConnect(current, "store-one");
+    const pending_payload = try browserTestImportPayload(allocator, current, "restart-pending", "store-one", "synthetic-cookie");
+    defer allocator.free(pending_payload);
+    try browserTestStart(current, pending_payload);
+    current.deinit();
+    current = try Engine.openWithKey(std.testing.io, allocator, path, key);
+    var decoded = try browser.decodeRequest(allocator, pending_payload, true, current.now());
+    defer decoded.deinit();
+    try std.testing.expectError(error.OperationIndeterminate, current.queueBrowserImport(allocator, decoded.validated, true));
+    try std.testing.expectEqual(@as(usize, 0), current.pending_browser_imports.items.len);
+    try std.testing.expectEqual(@as(usize, 0), current.state.grants.items.len);
+    const completed_payload = try browserTestImportPayload(allocator, current, "restart-completed", "store-one", "synthetic-cookie");
+    defer allocator.free(completed_payload);
+    try browserTestStart(current, completed_payload);
+    try browserTestFinish(current, 43);
+    current.deinit();
+    current = try Engine.openWithKey(std.testing.io, allocator, path, key);
+    defer current.deinit();
+    const replay = try browserTestReplay(current, completed_payload);
+    defer allocator.free(replay);
+    try std.testing.expect(std.mem.indexOf(u8, replay, "\"accepted\":true") != null);
+    try std.testing.expectEqual(@as(usize, 0), current.pending_browser_imports.items.len);
+    try std.testing.expectEqual(@as(usize, 1), current.state.grants.items.len);
+}
+
+test "disconnect during browser identity IO fences enrollment and deletes retained grant ciphertext" {
+    const allocator = std.testing.allocator;
+    var directory = std.testing.tmpDir(.{});
+    defer directory.cleanup();
+    try std.testing.expectEqual(@as(c_int, 0), std.c.fchmodat(directory.dir.handle, ".", 0o700, 0));
+    const path = try directory.dir.realPathFileAlloc(std.testing.io, ".", allocator);
+    defer allocator.free(path);
+    const current = try Engine.openWithKey(std.testing.io, allocator, path, @splat(0x45));
+    defer current.deinit();
+    try browserTestConnect(current, "store-one");
+    const payload = try browserTestImportPayload(allocator, current, "disconnect-io", "store-one", "synthetic-cookie");
+    defer allocator.free(payload);
+    try browserTestStart(current, payload);
+    try browserTestDisconnect(current, 1);
+    var pending = current.pending_browser_imports.orderedRemove(0);
+    defer pending.deinit(current.allocator);
+    const body = try current.allocator.dupe(u8, "{\"id\":44,\"login\":\"synthetic-user\",\"type\":\"User\"}");
+    var completion: transport.Completion = .{ .id = pending.network_id, .result = .{ .response = .{ .status = 200, .body = body, .streaming = false } } };
+    defer completion.deinit(current.allocator);
+    try std.testing.expectError(error.SourceUnauthorized, current.finishBrowserImport(pending, completion));
+    try current.restoreCommitted();
+    try std.testing.expectEqual(@as(usize, 0), current.state.grants.items.len);
+    var decoded = try browser.decodeRequest(allocator, payload, true, current.now());
+    defer decoded.deinit();
+    try std.testing.expectError(error.OperationIndeterminate, current.queueBrowserImport(allocator, decoded.validated, true));
+    const retained = try browserTestImportPayload(allocator, current, "disconnect-retained", "store-one", "synthetic-cookie");
+    defer allocator.free(retained);
+    const reconnect_payload = try std.fmt.allocPrint(allocator,
+        "{{\"version\":1,\"id\":\"reconnect\",\"method\":\"browser.connect\",\"params\":{{\"sourceId\":\"source-1\",\"adapter\":\"fixture\",\"origin\":\"https://fixture.invalid\",\"provenance\":{{\"channel\":\"release\",\"browser\":\"firefox\",\"extensionId\":\"omux@xoxd.ai\"}},\"operationId\":\"reconnect-operation\",\"expectedRevision\":\"{d}\",\"context\":{{\"storeId\":\"store-one\"}}}}}}", .{current.revision});
+    defer allocator.free(reconnect_payload);
+    var reconnect = try browser.decodeRequest(allocator, reconnect_payload, true, current.now());
+    defer reconnect.deinit();
+    const connected = try current.handleBrowser(allocator, reconnect.validated);
+    defer allocator.free(connected);
+    try browserTestStart(current, retained);
+    try browserTestFinish(current, 45);
+    const grant = current.state.grants.items[0];
+    try browserTestDisconnect(current, 3);
+    try std.testing.expect((try current.db.?.readGrantStatus(grant.account_id, grant.id)) == null);
+    try std.testing.expectEqual(domain.SourceStatus.disconnected, current.state.sources.items[0].status);
 }
