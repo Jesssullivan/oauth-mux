@@ -20,7 +20,11 @@ Execution follows `docs/plans/omux-native-continuity-sprint-2026-10-27.md` and `
 
 The original checkout's current 899-entry porcelain status hashes to `2f66d20329efc6603a6f3e36a43e6bad1b5e228bd9a0bb3e69e48fd40c601ecc`, exactly matching the preserved manifest. Integration is at `3673604`; nothing has been pushed or merged to main.
 
-Reviewed Git, evidence, Codex owned-history, build/Yoga, browser lifecycle/acquisition, Linux custody/Home Manager/SIWC, Claude request-authority, and SDK custody repairs are integrated. Their focused lane results are model or synthetic evidence only. Production browser acquisition remains disabled and the SDK selector remains `UNSELECTED` while the genuine producer gate runs.
+Reviewed Git, evidence, Codex owned-history, build/Yoga, browser lifecycle/acquisition, Linux custody/Home Manager/SIWC, Claude request-authority, and SDK custody repairs are integrated. Their focused lane results are model or synthetic evidence only. Production browser acquisition remains disabled and the SDK selector remains `UNSELECTED`.
+
+The genuine SDK producer is blocked before execution because the declared `/nix/store/12waya019j1aiimr0j91lpdfk145xi9i-omux-bazel-closure` and `/nix/store/75bkaivfbwq3x8cs7155hag7hs1chjcx-source` paths are absent. No Bazel-only realization route exists: the flake package and canonical source rules intentionally import pre-realized paths. The minimal operator action is `nix build --no-link --print-out-paths .#packages.x86_64-linux.bazel-closure` from the L1 worktree, then confirmation of both exact paths. This outside-Bazel shared-store action was not executed by an agent.
+
+L7 review blocked its first commit on unavailable-zero exhaustion, non-closed macOS decoding, stale/incomplete numeric presentation, and Qt parity. The lane is repairing those without touching the renewal-owned engine files; the production snapshot projection join remains serialized.
 
 The renewal and state/client lanes were respawned from their partial work. The integrated browser review passed at source snapshot `3673604`, with production acquisition still disabled and explicit-null partition normalization reserved before future adapter enablement. The native-adapter review blocked the integrated Claude source on attempt-blind post-handoff reports and loss of stale-generation authority after restart; `agent-15` is repairing both with production-path regressions before re-review. No blocker was reported in the inspected Git, Codex, native-owner, or transport paths.
 

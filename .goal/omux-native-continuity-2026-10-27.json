@@ -30,7 +30,7 @@
   "evidence_classes": ["source", "synthetic", "native", "installed", "live", "blocked", "unrun"],
   "gates": {
     "current_source_baseline": "focused_lane_passes_reported_docs_passed_integrated_rerun_pending_after_active_lane_servers_full_graph_unrun",
-    "genuine_public_sdk": "producer_running_selector_UNSELECTED",
+    "genuine_public_sdk": "blocked_missing_declared_closure_and_nixpkgs_source_operator_nix_build_required_selector_UNSELECTED",
     "codex_60_method_native_package": "unrun",
     "codex_ordinary_accepted_history_resume": "unrun",
     "normal_original_vault": "blocked_pending_operator_authorization",
@@ -46,13 +46,13 @@
     "whole_tin_2057": "open"
   },
   "lanes": {
-    "L1": {"linear": ["TIN-5338", "TIN-2050"], "state": "custody_integrated_genuine_producer_running"},
+    "L1": {"linear": ["TIN-5338", "TIN-2050"], "state": "custody_integrated_producer_blocked_operator_only_closure_realization"},
     "L2": {"linear": ["TIN-3032", "TIN-5336", "TIN-2052", "TIN-5339"], "state": "production_replay_repair_respawned"},
     "L3": {"linear": ["TIN-5338", "TIN-5421", "TIN-1818"], "state": "integrated_focused_pass"},
     "L4": {"linear": ["TIN-2063", "TIN-5340", "TIN-2078", "TIN-2071", "TIN-2723", "TIN-5335", "TIN-2830", "TIN-5443"], "state": "integrated_focused_pass"},
     "L5": {"linear": ["TIN-2720"], "state": "integrated_security_review_pass_production_disabled"},
     "L6": {"linear": ["TIN-5442"], "state": "integrated_focused_pass"},
-    "L7": {"linear": ["TIN-1798", "TIN-2400", "TIN-1803", "TIN-2797"], "state": "implementation_respawned_uncommitted"},
+    "L7": {"linear": ["TIN-1798", "TIN-2400", "TIN-1803", "TIN-2797"], "state": "review_blocked_capacity_redaction_qt_repair_running_engine_join_serialized"},
     "L8": {"linear": ["TIN-2077", "TIN-1824"], "state": "blocked_attempt_attribution_and_restart_generation_repair_running"},
     "L9": {"linear": ["TIN-5341"], "state": "integrated_focused_pass"},
     "L10": {"linear": ["TIN-2050", "TIN-2805", "TIN-2806"], "state": "integrated_focused_pass"},
