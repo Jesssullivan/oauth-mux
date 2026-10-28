@@ -30,7 +30,7 @@ pub const cli = [_]Cli{
     .{ .name = "sign-in cancel", .summary = "Withdraw this enrollment/source's local consent and paired grants; issued work may have occurred and provider revocation is not claimed.", .usage = "omux sign-in <cancel|remove> <opaque-transaction-id>" },
     .{ .name = "operation status", .summary = "Resolve the original opaque mutation after an unknown reply; never replay or submit a new operation automatically.", .usage = "omux operation status <opaque-operation-id>" },
     .{ .name = "enroll", .summary = "Experimental external-source credential import using JSON on stdin; separate from daemon-owned sign-in. --wait observes only the original enrollment job for up to 30 seconds; unresolved outcomes never retry import.", .usage = "omux enroll [--wait] <opaque-source-id>" },
-    .{ .name = "integration status", .summary = "Inspect native integration readiness and proof limitations.", .usage = "omux integration status" },
+    .{ .name = "integration status", .summary = "Inspect native mechanisms separately from synthetic evidence, live evidence and support.", .usage = "omux integration status" },
     .{ .name = "integration install", .summary = "Install a reversible integration after proving its prerequisites.", .usage = "omux integration install <adapter> [config-path]" },
     .{ .name = "integration discover", .summary = "Inspect bounded authenticated native owner inventory in the selected integration context; hook compatibility is experimental, not native support.", .usage = "omux integration discover [codex [config-path]]" },
     .{ .name = "integration attach", .summary = "An owner endpoint is required; use stdin RPC integrations.attach or native controls with the selected owner tuple. This typed command cannot select a process automatically.", .usage = "omux integration attach <adapter> [thread-id]" },
@@ -78,6 +78,9 @@ const Integration = struct {
     label: []const u8,
     status: []const u8,
     summary: []const u8,
+    ordinaryLaunch: catalog.Fact,
+    stockApplicationSupport: bool,
+    liveContinuity: catalog.Evidence,
     capabilities: []const []const u8,
     capabilityDetails: []const catalog.Capability,
 };
@@ -134,6 +137,9 @@ fn renderWithProvenance(allocator: std.mem.Allocator, provenance: Provenance) ![
             .label = adapter.display_name,
             .status = adapter.status,
             .summary = adapter.summary,
+            .ordinaryLaunch = adapter.ordinary_launch,
+            .stockApplicationSupport = adapter.stock_application_support,
+            .liveContinuity = adapter.live_continuity,
             .capabilities = capabilities,
             .capabilityDetails = adapter.capabilities,
         };
@@ -157,6 +163,14 @@ fn renderWithProvenance(allocator: std.mem.Allocator, provenance: Provenance) ![
         .api = .{ .version = control.protocol_version, .methods = control.methods },
         .integrations = integrations,
         .lifecycle = .{ .states = states },
+        .stateContract = .{
+            .independentAccountEvidence = [_][]const u8{ "lifecycle", "grant", "entitlement", "readiness" },
+            .observationFreshness = [_][]const u8{ "unknown", "current", "stale" },
+            .capacityStates = [_][]const u8{ "unknown", "available", "unavailable", "exhausted" },
+            .unknownReady = false,
+            .unknownExhausted = false,
+            .incompleteCapacityHasKnownTotal = false,
+        },
     }, .{ .whitespace = .indent_2 });
 }
 
@@ -174,13 +188,24 @@ test "reference separates experimental successor and historical stable downloads
     try std.testing.expect(root.get("provenance").?.object.get("sourceRevision").? == .null);
     for (root.get("integrations").?.array.items) |item| {
         try std.testing.expect(!std.mem.eql(u8, "live-proven", item.object.get("status").?.string));
+        try std.testing.expect(!item.object.get("stockApplicationSupport").?.bool);
+        try std.testing.expectEqualStrings("unobserved", item.object.get("liveContinuity").?.string);
+        try std.testing.expect(item.object.get("ordinaryLaunch").?.object.contains("mechanism"));
+        try std.testing.expect(item.object.get("ordinaryLaunch").?.object.contains("evidence"));
         const details = item.object.get("capabilityDetails").?.array.items;
         try std.testing.expect(details.len > 0);
         for (details) |detail| {
             try std.testing.expect(detail.object.get("limitation").?.string.len > 0);
-            try std.testing.expect(!std.mem.eql(u8, "live_proven", detail.object.get("proof").?.string));
+            try std.testing.expect(detail.object.contains("mechanism"));
+            try std.testing.expect(!std.mem.eql(u8, "live_proven", detail.object.get("evidence").?.string));
+            try std.testing.expect(!detail.object.contains("proof"));
         }
     }
+    const state_contract = root.get("stateContract").?.object;
+    try std.testing.expect(!state_contract.get("unknownReady").?.bool);
+    try std.testing.expect(!state_contract.get("unknownExhausted").?.bool);
+    try std.testing.expect(!state_contract.get("incompleteCapacityHasKnownTotal").?.bool);
+    try std.testing.expectEqual(@as(usize, 4), state_contract.get("independentAccountEvidence").?.array.items.len);
 }
 
 test "CLI help and generated commands share the same catalog" {

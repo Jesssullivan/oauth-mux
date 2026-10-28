@@ -18,6 +18,24 @@ pub const Identity = struct {
     verified: bool = false,
 };
 pub const AccountLifecycle = enum { active, paused, draining };
+pub const EvidenceState = enum {
+    unknown,
+    verified,
+    failed,
+
+    pub fn ready(self: EvidenceState) bool {
+        return self == .verified;
+    }
+};
+pub const AccountEvidence = struct {
+    grant: EvidenceState = .unknown,
+    entitlement: EvidenceState = .unknown,
+    readiness: EvidenceState = .unknown,
+
+    pub fn ready(self: AccountEvidence) bool {
+        return self.grant.ready() and self.entitlement.ready() and self.readiness.ready();
+    }
+};
 pub const Account = struct {
     id: []const u8,
     identity: Identity,
@@ -26,6 +44,31 @@ pub const Account = struct {
     lifecycle: AccountLifecycle = .active,
     source_ids: []const []const u8 = &.{},
 };
+pub const RedactedAccountView = struct {
+    id: []const u8,
+    label: []const u8,
+    account_type: []const u8,
+    lifecycle: AccountLifecycle,
+    identity: struct { provider: []const u8, verified: bool },
+    source_ids: []const []const u8,
+    evidence: AccountEvidence,
+
+    pub fn ready(self: RedactedAccountView) bool {
+        return self.lifecycle == .active and self.identity.verified and self.evidence.ready();
+    }
+};
+
+pub fn redactedAccountView(account: Account, evidence: AccountEvidence) RedactedAccountView {
+    return .{
+        .id = account.id,
+        .label = account.label,
+        .account_type = account.account_type,
+        .lifecycle = account.lifecycle,
+        .identity = .{ .provider = account.identity.provider, .verified = account.identity.verified },
+        .source_ids = account.source_ids,
+        .evidence = evidence,
+    };
+}
 pub const SourceKind = enum { native_store, oauth, browser, explicit };
 pub const SourceStatus = enum { connected, detached, disconnected };
 pub const Source = struct {
@@ -96,6 +139,56 @@ pub const Observation = struct {
     status: ObservationStatus = .ready,
     provenance: ObservationProvenance,
 };
+pub const Freshness = enum { unknown, current, stale };
+pub const CapacityState = enum { unknown, available, unavailable, exhausted };
+pub const RedactedObservationView = struct {
+    account_id: []const u8,
+    resource: Resource,
+    bucket_id: []const u8,
+    remaining: ?f64,
+    limit: ?f64,
+    window_start: i64,
+    window_end: i64,
+    observed_at: i64,
+    expires_at: i64,
+    status: ObservationStatus,
+    provenance: ObservationProvenance,
+    freshness: Freshness,
+    capacity: CapacityState,
+};
+
+pub fn observationFreshness(observation: Observation, now: i64) Freshness {
+    if (observation.status == .unknown or observation.observed_at > now or observation.window_start > now) return .unknown;
+    if (observation.expires_at <= now or observation.window_end <= now) return .stale;
+    return .current;
+}
+
+pub fn redactedObservationView(observation: Observation, now: i64) RedactedObservationView {
+    const freshness = observationFreshness(observation, now);
+    const current = freshness == .current;
+    return .{
+        .account_id = observation.account_id,
+        .resource = observation.resource,
+        .bucket_id = observation.bucket_id,
+        .remaining = if (current) observation.remaining else null,
+        .limit = if (current) observation.limit else null,
+        .window_start = observation.window_start,
+        .window_end = observation.window_end,
+        .observed_at = observation.observed_at,
+        .expires_at = observation.expires_at,
+        .status = observation.status,
+        .provenance = observation.provenance,
+        .freshness = freshness,
+        .capacity = if (!current)
+            .unknown
+        else if (observation.remaining == 0)
+            .exhausted
+        else if (observation.status == .unavailable)
+            .unavailable
+        else
+            .available,
+    };
+}
 pub const Demand = struct {
     provider: []const u8,
     issuer: ?[]const u8 = null,
@@ -179,7 +272,37 @@ pub const Aggregation = struct {
     limit: ?f64 = 0,
     buckets: usize = 0,
     unknown_buckets: usize = 0,
+    observed_at: ?i64 = null,
+    expires_at: ?i64 = null,
 };
+pub const RedactedAggregationView = struct {
+    complete: bool,
+    remaining: ?f64,
+    limit: ?f64,
+    buckets: usize,
+    unknown_buckets: usize,
+    observed_at: ?i64,
+    expires_at: ?i64,
+    capacity: CapacityState,
+};
+
+pub fn redactedAggregationView(aggregate: Aggregation) RedactedAggregationView {
+    return .{
+        .complete = aggregate.complete,
+        .remaining = if (aggregate.complete) aggregate.remaining else null,
+        .limit = if (aggregate.complete) aggregate.limit else null,
+        .buckets = aggregate.buckets,
+        .unknown_buckets = aggregate.unknown_buckets,
+        .observed_at = aggregate.observed_at,
+        .expires_at = aggregate.expires_at,
+        .capacity = if (!aggregate.complete)
+            .unknown
+        else if (aggregate.remaining == 0)
+            .exhausted
+        else
+            .available,
+    };
+}
 /// Snapshot contains no access tokens, refresh tokens, cookies or factor material.
 pub const Snapshot = struct {
     schema_version: u32 = 1,
@@ -808,6 +931,8 @@ pub const State = struct {
                 result.unknown_buckets += 1;
                 continue;
             }
+            result.observed_at = if (result.observed_at) |observed_at| @max(observed_at, observation.observed_at) else observation.observed_at;
+            result.expires_at = if (result.expires_at) |expires_at| @min(expires_at, observation.expires_at, observation.window_end) else @min(observation.expires_at, observation.window_end);
             var previous = false;
             for (self.observations.items[0..i]) |other| {
                 if (self.sameBucket(other, observation) and freshForAggregation(other, now)) {
@@ -1406,6 +1531,107 @@ fn fixtureDemand() Demand {
 }
 fn fixtureObservation(account_id: []const u8, bucket: []const u8, remaining: f64) Observation {
     return .{ .account_id = account_id, .resource = .{ .kind = "requests" }, .bucket_id = bucket, .remaining = remaining, .limit = 100, .window_start = 0, .window_end = 100, .observed_at = 1, .expires_at = 50, .provenance = .fixture };
+}
+
+test "redacted account views keep independent evidence unknown and omit provider identity" {
+    const account: Account = .{
+        .id = "opaque-account",
+        .identity = fixtureIdentity("raw-provider-subject"),
+        .label = "Operator label",
+        .lifecycle = .paused,
+    };
+    var view = redactedAccountView(account, .{});
+    try std.testing.expect(!view.ready());
+    try std.testing.expectEqual(EvidenceState.unknown, view.evidence.grant);
+    try std.testing.expectEqual(EvidenceState.unknown, view.evidence.entitlement);
+    try std.testing.expectEqual(EvidenceState.unknown, view.evidence.readiness);
+
+    view.lifecycle = .active;
+    view.evidence.grant = .verified;
+    try std.testing.expect(!view.ready());
+    view.evidence.entitlement = .verified;
+    view.evidence.readiness = .verified;
+    try std.testing.expect(view.ready());
+    view.lifecycle = .draining;
+    try std.testing.expect(!view.ready());
+    view.lifecycle = .active;
+    view.identity.verified = false;
+    try std.testing.expect(!view.ready());
+
+    const encoded = try std.json.Stringify.valueAlloc(std.testing.allocator, view, .{});
+    defer std.testing.allocator.free(encoded);
+    for ([_][]const u8{ "raw-provider-subject", "https://issuer.example", "subject", "tenant", "issuer", "access_token", "refresh_token" }) |forbidden| {
+        try std.testing.expect(std.mem.indexOf(u8, encoded, forbidden) == null);
+    }
+    const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, encoded, .{});
+    defer parsed.deinit();
+    const identity = parsed.value.object.get("identity").?.object;
+    try std.testing.expectEqualStrings("example", identity.get("provider").?.string);
+    try std.testing.expect(!identity.get("verified").?.bool);
+    try std.testing.expectEqual(@as(usize, 2), identity.count());
+}
+
+test "redacted observation freshness and capacity never promote unknown or stale zero" {
+    const Case = struct {
+        status: ObservationStatus,
+        remaining: f64,
+        now: i64,
+        freshness: Freshness,
+        capacity: CapacityState,
+        numeric: bool,
+    };
+    const cases = [_]Case{
+        .{ .status = .unknown, .remaining = 0, .now = 10, .freshness = .unknown, .capacity = .unknown, .numeric = false },
+        .{ .status = .ready, .remaining = 0, .now = 50, .freshness = .stale, .capacity = .unknown, .numeric = false },
+        .{ .status = .ready, .remaining = 0, .now = 10, .freshness = .current, .capacity = .exhausted, .numeric = true },
+        .{ .status = .unavailable, .remaining = 5, .now = 10, .freshness = .current, .capacity = .unavailable, .numeric = true },
+        .{ .status = .ready, .remaining = 5, .now = 10, .freshness = .current, .capacity = .available, .numeric = true },
+    };
+    for (cases) |case| {
+        var observation = fixtureObservation("account-a", "bucket", case.remaining);
+        observation.status = case.status;
+        const view = redactedObservationView(observation, case.now);
+        try std.testing.expectEqual(case.freshness, view.freshness);
+        try std.testing.expectEqual(case.capacity, view.capacity);
+        try std.testing.expectEqual(case.numeric, view.remaining != null);
+        try std.testing.expectEqual(case.numeric, view.limit != null);
+        try std.testing.expectEqual(ObservationProvenance.fixture, view.provenance);
+        try std.testing.expectEqual(@as(i64, 1), view.observed_at);
+        try std.testing.expectEqual(@as(i64, 50), view.expires_at);
+    }
+    var future = fixtureObservation("account-a", "bucket", 0);
+    future.window_start = 20;
+    try std.testing.expectEqual(CapacityState.unknown, redactedObservationView(future, 10).capacity);
+    future.window_start = 0;
+    future.observed_at = 20;
+    try std.testing.expectEqual(CapacityState.unknown, redactedObservationView(future, 10).capacity);
+}
+
+test "grouped redacted capacity retains freshness and incomplete never becomes exhausted" {
+    var state = try fixtureState();
+    defer state.deinit();
+    try state.observe(fixtureObservation("account-a", "shared", 0));
+    const partial = state.aggregate("example", "https://issuer.example", .{ .kind = "requests" }, 0, 100, 10);
+    const partial_view = redactedAggregationView(partial);
+    try std.testing.expect(!partial.complete);
+    try std.testing.expectEqual(CapacityState.unknown, partial_view.capacity);
+    try std.testing.expect(partial_view.remaining == null);
+    try std.testing.expect(partial_view.limit == null);
+    try std.testing.expectEqual(@as(?i64, 1), partial_view.observed_at);
+    try std.testing.expectEqual(@as(?i64, 50), partial_view.expires_at);
+    try std.testing.expectEqual(@as(usize, 1), partial_view.unknown_buckets);
+
+    try state.observe(fixtureObservation("account-b", "shared", 0));
+    const complete = redactedAggregationView(state.aggregate("example", "https://issuer.example", .{ .kind = "requests" }, 0, 100, 10));
+    try std.testing.expect(complete.complete);
+    try std.testing.expectEqual(CapacityState.exhausted, complete.capacity);
+    try std.testing.expectEqual(@as(?f64, 0), complete.remaining);
+    try std.testing.expectEqual(@as(usize, 0), complete.unknown_buckets);
+
+    const stale = redactedAggregationView(state.aggregate("example", "https://issuer.example", .{ .kind = "requests" }, 0, 100, 50));
+    try std.testing.expectEqual(CapacityState.unknown, stale.capacity);
+    try std.testing.expect(stale.remaining == null);
+    try std.testing.expect(stale.observed_at == null);
 }
 
 test "R-N13 isolated candidate preserves associations and refuses forget without live changes" {

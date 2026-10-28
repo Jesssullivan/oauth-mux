@@ -29,6 +29,18 @@ struct StateRow: Identifiable {
                   observed <= now, start <= now else { return "Unknown" }
             return expiry <= now || end <= now ? "Stale" : "Current"
         }
+        if field == "capacity" {
+            if let explicit = value["capacity"].string { return explicit }
+            if let complete = value["complete"].boolean {
+                guard complete, let remaining = value["remaining"].number else { return "unknown" }
+                return remaining == 0 ? "exhausted" : "available"
+            }
+            guard text("freshness") == "Current", let status = value["status"].string,
+                  let remaining = value["remaining"].number else { return "unknown" }
+            if remaining == 0 { return "exhausted" }
+            if status == "unavailable" { return "unavailable" }
+            return status == "ready" ? "available" : "unknown"
+        }
         if field == "remaining", text("freshness") == "Unknown" { return "Unknown" }
         if field == "remaining", value["complete"].boolean == false,
            value["buckets"].number == 0 { return "Unknown" }
@@ -171,7 +183,8 @@ final class DaemonStore: ObservableObject {
         do {
             let value = try await connection.request("state.snapshot")
             guard case .object = value, value["custody_available"].boolean == true,
-                  case .array = value["accounts"], verificationInteger(value["revision"]) != nil else {
+                  case .array(let accounts) = value["accounts"], accounts.allSatisfy(validRedactedAccount),
+                  verificationInteger(value["revision"]) != nil else {
                 throw ControlError.invalidFrame
             }
             snapshot = value
@@ -191,16 +204,34 @@ final class DaemonStore: ObservableObject {
                 let capabilities = adapter["capabilities"].array
                 return .object([
                     "id": .string(id), "adapter": .string(id), "installed": .bool(installed.contains(.string(id))),
-                    "capability": .string(capabilities.map { "\($0["name"].display) (\($0["proof"].display))" }.joined(separator: "; ")),
+                    "stock_application_support": adapter["stock_application_support"],
+                    "live_continuity": adapter["live_continuity"],
+                    "capability": .string(capabilities.map { "\($0["name"].display) (mechanism: \($0["mechanism"].display); evidence: \($0["evidence"].display))" }.joined(separator: "; ")),
                     "limitation": .string(capabilities.map { "\($0["name"].display): \($0["limitation"].display)" }.joined(separator: "\n"))
                 ])
             } : result["integrations"].array
             integrations = rawRows.enumerated().map { index, item in
                 StateRow(id: item["id"].string ?? "integration-\(index)", value: item)
             }
-            integrationMessage = ""
+            integrationMessage = "Mechanisms and evidence are independent; synthetic evidence is not live support."
         } catch {
             integrationMessage = "Integration status is unavailable. Displayed capabilities may be stale."
+        }
+    }
+
+    private func validRedactedAccount(_ account: JSONValue) -> Bool {
+        guard case .object = account,
+              let id = account["id"].string, !id.isEmpty,
+              let lifecycle = account["lifecycle"].string, ["active", "paused", "draining"].contains(lifecycle),
+              case .object(let identity) = account["identity"],
+              identity["provider"]?.string != nil, identity["verified"]?.boolean != nil,
+              Set(identity.keys).isDisjoint(with: ["issuer", "subject", "tenant"]) else { return false }
+        let evidence = account["evidence"]
+        if evidence == .null { return true }
+        guard case .object = evidence else { return false }
+        return ["grant", "entitlement", "readiness"].allSatisfy {
+            guard let state = evidence[$0].string else { return false }
+            return ["unknown", "verified", "failed"].contains(state)
         }
     }
 
