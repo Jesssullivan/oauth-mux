@@ -416,6 +416,31 @@ class RetainedTreeProducerModels(unittest.TestCase):
             else: del changed["carrier"][0]["logical_path"]
             with self.subTest(fault=fault), self.assertRaises(ValueError): producer._descriptor(core.encoded(changed), clock)
 
+    def test_actual_materializer_accepts_precreated_empty_bazel_tree_output(self):
+        import codex_native_retained_sdk_tree_producer as producer
+        from codex_retained_sdk_tree_fixture import TinyCarrier
+        from codex_retained_sdk_tree_admission_fixture import DeclaredTreeFixture
+        with TinyCarrier() as tiny, DeclaredTreeFixture(tiny) as fixture:
+            (fixture.output / "tree").mkdir(mode=0o700)
+            producer.materialize(fixture.materialize_args())
+            self.assertTrue((fixture.output / "tree").is_dir())
+            for name in ("inventory.json", "receipt.json", "recipe.json"):
+                self.assertTrue((fixture.output / name).is_file())
+            self.assertFalse((fixture.output / ".sdk-tree-creation-private").exists())
+
+    def test_actual_materializer_refuses_precreated_nonempty_tree_output(self):
+        import codex_native_retained_sdk_tree_producer as producer
+        from codex_retained_sdk_tree_fixture import TinyCarrier
+        from codex_retained_sdk_tree_admission_fixture import DeclaredTreeFixture
+        with TinyCarrier() as tiny, DeclaredTreeFixture(tiny) as fixture:
+            (fixture.output / "tree").mkdir(mode=0o700)
+            foreign = fixture.output / "tree/foreign"
+            foreign.write_bytes(b"foreign")
+            with self.assertRaisesRegex(ValueError, "sdk-tree-precreated-output-not-empty"):
+                producer.materialize(fixture.materialize_args())
+            self.assertEqual(foreign.read_bytes(), b"foreign")
+            self.assertFalse((fixture.output / ".sdk-tree-creation-private").exists())
+
     def test_actual_qualifier_rejects_same_byte_code_swap_after_last_full_tree_proof_without_marker(self):
         import io
         from contextlib import redirect_stdout

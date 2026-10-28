@@ -356,6 +356,22 @@ def _keep_root(roots, role, path, clock, sdk_domain):
         raise
 
 
+def _empty_tree_output(parent, clock):
+    fd = os.open("tree", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+        dir_fd=parent.fd)
+    try:
+        before = core.identity(os.fstat(fd), True)
+        core.need(stat.S_ISDIR(before[4]) and before[2] == os.getuid()
+            and before == core.identity(os.stat("tree", dir_fd=parent.fd, follow_symlinks=False), True),
+            "sdk-tree-precreated-output-custody")
+        with os.scandir(fd) as entries:
+            core.need(next(entries, None) is None, "sdk-tree-precreated-output-not-empty")
+        parent.check(); clock.tick()
+        return before
+    finally:
+        os.close(fd)
+
+
 def _relocate_owned_tree(stage, parent, tree_fd, expected, clock):
     """Move only the same owned top directory; descendants stay sealed."""
     stage.check(); parent.check(); clock.tick()
@@ -378,10 +394,10 @@ def _relocate_owned_tree(stage, parent, tree_fd, expected, clock):
             and writable == core.identity(os.stat("tree", dir_fd=stage.fd,
                 follow_symlinks=False), True), "sdk-tree-private-writable-held-root")
         stage.check(); parent.check(); clock.tick()
-        try: os.stat("tree", dir_fd=parent.fd, follow_symlinks=False)
+        try: _empty_tree_output(parent, clock)
         except FileNotFoundError: pass
-        else: raise ValueError("SDK carrier refused: sdk-tree-relocation-output-already-exists")
-        clock.tick()
+        else: os.rmdir("tree", dir_fd=parent.fd)
+        parent.check(); clock.tick()
         os.rename("tree", "tree", src_dir_fd=stage.fd, dst_dir_fd=parent.fd)
         core.need(writable == core.identity(os.fstat(tree_fd), True) == core.identity(
             os.stat("tree", dir_fd=parent.fd, follow_symlinks=False), True),
@@ -459,9 +475,13 @@ def materialize(args):
         sdk_domain.bind_output(parent_path)
         parent = public.WriterDirectory(parent_path, sdk_domain)
         for name in ("tree", "inventory.json", "receipt.json", "recipe.json", ".sdk-tree-creation-private"):
-            try: os.stat(name, dir_fd=parent.fd, follow_symlinks=False)
-            except FileNotFoundError: pass
-            else: raise ValueError("SDK carrier refused: sdk-tree-output-already-exists")
+            if name == "tree":
+                try: _empty_tree_output(parent, clock)
+                except FileNotFoundError: pass
+            else:
+                try: os.stat(name, dir_fd=parent.fd, follow_symlinks=False)
+                except FileNotFoundError: pass
+                else: raise ValueError("SDK carrier refused: sdk-tree-output-already-exists")
         parent.check(); clock.tick()
         os.mkdir(".sdk-tree-creation-private", mode=0o700, dir_fd=parent.fd)
         stage_path = parent_path / ".sdk-tree-creation-private"

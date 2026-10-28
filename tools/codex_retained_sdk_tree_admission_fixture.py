@@ -98,6 +98,7 @@ class DeclaredTreeFixture:
         self.source_epoch = self.root / UUID_SOURCE
         self.entry = time.monotonic_ns()
         self.until = self.entry + 1200 * 10**9
+        self.seal_until = self.entry + seal_guard.SEAL_GUARD_SECONDS * 10**9
         self.commit, self.graph = "a" * 40, "b" * 64
         self.context = {"MODE": admission.PROFILE, "ENTRY_NS": str(self.entry),
             "DEADLINE_NS": str(self.until), "EPOCH": str(self.tree_epoch),
@@ -171,17 +172,17 @@ class DeclaredTreeFixture:
             "carrier_receipt_sha256": self.tiny.carrier_pin, "origin_receipt_sha256": self.tiny.origin_pin,
             "producer_context": {"mode": metadata.SEAL_PROFILE, "epoch": str(self.seal_epoch),
                 "source_commit": self.commit, "graph_sha256": self.graph,
-                "entry_monotonic_ns": self.entry, "deadline_monotonic_ns": self.until,
-                "work_cutoff_monotonic_ns": self.entry + 1170 * 10**9},
+                "entry_monotonic_ns": self.entry, "deadline_monotonic_ns": self.seal_until,
+                "work_cutoff_monotonic_ns": self.entry + seal_guard.SEAL_WORK_SECONDS * 10**9},
             "files": files, "all_four_leaves_rechecked": True, "sdk_execution_qualified": False,
             "metadata_qualified": False, "compiler_qualified": False, "runtime_qualified": False}
         paths, evidence = _evidence(self.seal_epoch, metadata.SEAL_TARGET, self.entry, core.encoded(program) + b"\n")
         paths["program_report"] = _write(report_path, core.encoded(program), 0o555)
         outer = _outer(self.seal_epoch, metadata.SEAL_TARGET, metadata.SEAL_PROFILE,
-            self.entry, self.until, self.seal_epoch / "output-base", self.graph, self.commit)
+            self.entry, self.seal_until, self.seal_epoch / "output-base", self.graph, self.commit)
         outer.update(test_evidence=evidence, cache_reuse_requested=False, cache_policy=None, cache_key=None,
             native_acquisition_inputs_reservation=seal_guard.projection(
-                metadata.SEAL_PROFILE, self.entry, self.until, True, _resident()))
+                metadata.SEAL_PROFILE, self.entry, self.seal_until, True, _resident()))
         paths["outer_receipt"] = _write(self.seal_epoch / "receipt.json", core.encoded(outer), 0o600)
         selected = {"original_selection": self.original_selection,
             "carrier": {"receipt_sha256": self.tiny.carrier_pin},

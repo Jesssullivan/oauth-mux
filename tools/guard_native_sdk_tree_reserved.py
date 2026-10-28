@@ -27,9 +27,9 @@ COHORTS = {PRODUCER: ['test', TARGET], SOURCE_PROFILE: ['test',
     '//tools:codex_native_siwc_catalog_tree_source_test',
     '//tools:codex_native_siwc_catalog_tree_source_producer']}
 FAMILY = 'fixed-retained-sdk-tree-dependency-state-v1'
-# A fresh dependency lineage leaves the unclean v1 failure state untouched.
+# A fresh dependency lineage leaves earlier unclean failure states untouched.
 # Receipt/evidence grammar stays FAMILY; no prior bytes become SDK authority.
-CACHE_FAMILY = 'fixed-retained-sdk-tree-dependency-state-v3'
+CACHE_FAMILY = 'fixed-retained-sdk-tree-dependency-state-v4'
 LAYOUT = 'tools/codex_native_retained_sdk_tree_materialized/sdk-tree-public'
 MEMORY, TASKS, CPU = kernel.MEMORY, kernel.TASKS, kernel.CPU
 Witness, WorkloadWitness = kernel.Witness, kernel.WorkloadWitness
