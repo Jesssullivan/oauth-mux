@@ -28,6 +28,85 @@ struct SetupReadinessReportFixture {
         throw Failure.acceptedInvalid(name)
     }
 
+    static func accountWire() -> [String: JSONValue] {
+        ["id": .string("opaque-account"), "label": .string("Fixture account"), "account_type": .string("fixture"),
+         "lifecycle": .string("active"), "source_ids": .array([.string("opaque-source")]),
+         "identity": .object(["provider": .string("github"), "verified": .bool(true)])]
+    }
+
+    static func parseAccount(_ value: JSONValue) throws -> RedactedAccount {
+        let bytes = try JSONEncoder().encode(value)
+        return try RedactedAccount.parse(JSONDecoder().decode(JSONValue.self, from: bytes))
+    }
+
+    static func rejectsAccount(_ value: JSONValue, _ name: String) throws {
+        do { _ = try parseAccount(value) }
+        catch RedactedAccount.InvalidAccount.unsupported { return }
+        throw Failure.acceptedInvalid(name)
+    }
+
+    static func redactedStateFixtures() throws {
+        var legacyFields = accountWire()
+        _ = try parseAccount(.object(legacyFields))
+        let evidence: JSONValue = .object(["grant": .string("unknown"), "entitlement": .string("unknown"), "readiness": .string("unknown")])
+        legacyFields["evidence"] = evidence
+        _ = try parseAccount(.object(legacyFields))
+        var nullEvidence = accountWire()
+        nullEvidence["evidence"] = .null
+        try rejectsAccount(.object(nullEvidence), "explicit null evidence is not the legacy absent shape")
+        var rootEvidence = accountWire()
+        rootEvidence["evidence"] = evidence
+        rootEvidence["grant"] = .string("verified")
+        try rejectsAccount(.object(rootEvidence), "evidence fields are not accepted at account level")
+        var unexpected = accountWire()
+        unexpected["unexpected"] = .bool(true)
+        try rejectsAccount(.object(unexpected), "unknown account field")
+
+        for level in ["account", "identity", "evidence"] {
+            for field in ["access_token", "refresh_token", "cookie", "cookies", "password", "otp", "issuer", "subject", "tenant"] {
+                var fields = accountWire()
+                fields["evidence"] = evidence
+                switch level {
+                case "account": fields[field] = .string("fixture-private-value")
+                case "identity":
+                    guard case .object(var identity) = fields["identity"] else { throw Failure.wrongProjection }
+                    identity[field] = .string("fixture-private-value")
+                    fields["identity"] = .object(identity)
+                default:
+                    guard case .object(var evidenceFields) = fields["evidence"] else { throw Failure.wrongProjection }
+                    evidenceFields[field] = .string("fixture-private-value")
+                    fields["evidence"] = .object(evidenceFields)
+                }
+                try rejectsAccount(.object(fields), "\(level) rejects \(field)")
+            }
+        }
+
+        let now = Date().timeIntervalSince1970
+        let resource: JSONValue = .object(["kind": .string("api-calls"), "target": .string("core"), "unit": .string("calls"), "scope": .string("github:rest:core")])
+        func observation(_ status: String, _ remaining: Double, _ expiry: Double) -> JSONValue {
+            .object(["account_id": .string("opaque-account"), "resource": resource, "remaining": .number(remaining),
+                     "status": .string(status), "observed_at": .number(now - 10), "expires_at": .number(now + expiry),
+                     "window_start": .number(now - 3600), "window_end": .number(now + 3600), "provenance": .string("fixture")])
+        }
+        let unavailable = StateRow(id: "unavailable", value: observation("unavailable", 0, 3600))
+        guard unavailable.text("freshness") == "Current", unavailable.text("remaining") == "0",
+              unavailable.text("capacity") == "unavailable" else { throw Failure.wrongProjection }
+        let exhausted = StateRow(id: "exhausted", value: observation("ready", 0, 3600))
+        guard exhausted.text("remaining") == "0", exhausted.text("capacity") == "exhausted" else { throw Failure.wrongProjection }
+        let unknown = StateRow(id: "unknown", value: observation("unknown", 0, 3600))
+        guard unknown.text("remaining") == "Unknown", unknown.text("capacity") == "unknown" else { throw Failure.wrongProjection }
+        let stale = StateRow(id: "stale", value: observation("ready", 42, -1))
+        guard stale.text("freshness") == "Stale", stale.text("remaining") == "Unknown",
+              stale.text("capacity") == "unknown" else { throw Failure.wrongProjection }
+
+        let partial = StateRow(id: "partial", value: .object(["complete": .bool(false), "remaining": .number(42),
+            "buckets": .integer(1), "unknown_buckets": .integer(1)]))
+        guard partial.text("remaining") == "Unknown", partial.text("capacity") == "unknown" else { throw Failure.wrongProjection }
+        let complete = StateRow(id: "complete", value: .object(["complete": .bool(true), "remaining": .number(0),
+            "buckets": .integer(1), "unknown_buckets": .integer(0)]))
+        guard complete.text("remaining") == "0", complete.text("capacity") == "exhausted" else { throw Failure.wrongProjection }
+    }
+
     static func main() throws {
         let pending = try parseWire(wire(false))
         let ready = try parseWire(wire(true))
@@ -87,6 +166,7 @@ struct SetupReadinessReportFixture {
         findings[6] = .object(native); unknown["findings"] = .array(findings)
         let future = try parseWire(unknown)
         guard !future.ready else { throw Failure.rejectedValid("unknown nonready finding") }
+        try redactedStateFixtures()
         print("OMUX_SETUP_READINESS_FIXTURE_OK")
     }
 }

@@ -43,9 +43,9 @@ QJsonObject capacitySnapshot(bool custodyReady) {
         {"buckets", 1}, {"unknown_buckets", 0}};
     auto partial = total;
     partial.insert("complete", false);
-    partial.insert("buckets", 0);
+    partial.insert("buckets", 1);
     partial.insert("unknown_buckets", 1);
-    partial.insert("remaining", 0);
+    partial.insert("remaining", 42);
     const QJsonObject sample {{"account_id", "retained-fixture"}, {"resource", resource}, {"remaining", 42},
         {"status", "ready"}, {"observed_at", now - 10}, {"expires_at", now + 3600},
         {"window_start", now - 3600}, {"window_end", now + 3600}};
@@ -138,11 +138,13 @@ QJsonObject drilldownSnapshot(bool custodyReady, int mode) {
     const QJsonObject account {{"id", "detail-account-a"}, {"label", "Descriptive fixture label"},
         {"identity", QJsonObject{{"provider", "github"}, {"verified", false}}},
         {"account_type", "fixture-type"}, {"lifecycle", "paused"},
+        {"evidence", QJsonObject{{"grant", "verified"}, {"entitlement", "unknown"}, {"readiness", "failed"}}},
         {"source_ids", QJsonArray{"detail-source-connected", "detail-source-detached"}}};
     auto otherAccount = account;
     otherAccount.insert("id", "detail-account-b");
     otherAccount.insert("identity", QJsonObject{{"provider", "github"}, {"verified", true}});
     otherAccount.insert("lifecycle", "active");
+    otherAccount.insert("evidence", QJsonObject{{"grant", "unknown"}, {"entitlement", "verified"}, {"readiness", "unknown"}});
     const QJsonObject source {{"id", "detail-source-connected"}, {"provider", "github"}, {"label", "Source fixture"},
         {"kind", "explicit"}, {"status", "connected"}, {"authorized_at", now - 100}, {"authorized_until", now + 1000}};
     auto detached = source;
@@ -441,7 +443,13 @@ int main(int argc, char **argv) {
                     else if (reopenResultMode == "extra-field") result.insert("extra", true);
                 }
                 else if (method == "integrations.status") {
-                    result = {{"adapters", QJsonArray{}}, {"installed", QJsonArray{}}};
+                    const QJsonArray capabilities {QJsonObject{{"name", "native_capability_handshake"},
+                        {"mechanism", "implemented"}, {"evidence", "unobserved"}, {"limitation", "Live evidence is required."}},
+                        QJsonObject{{"name", "per_thread_request_handoff"}, {"mechanism", "implemented"},
+                            {"evidence", "synthetic_only"}, {"limitation", "Synthetic evidence is not live support."}}};
+                    result = {{"adapters", QJsonArray{QJsonObject{{"id", "codex"},
+                        {"stock_application_support", false}, {"live_continuity", "unobserved"}, {"capabilities", capabilities}}}},
+                        {"installed", QJsonArray{}}};
                     if (pendingRemovalFixture) {
                         result.insert("adapters", QJsonArray{QJsonObject{{"id", "codex"}, {"capabilities", QJsonArray{}}}});
                         result.insert("installed", QJsonArray{QString("codex")});
@@ -500,16 +508,31 @@ int main(int argc, char **argv) {
             || capacity->item(0, 2)->text() != "github:rest:core"
             || capacity->item(0, 5)->text() == "Unknown"
             || capacity->item(0, 6)->text() != "Complete at snapshot"
-            || capacity->item(0, 7)->text() != "—"
-            || capacity->item(1, 3)->text() != "Unknown"
+            || capacity->item(0, 7)->text() != "—" || capacity->item(0, 8)->text() != "available"
+            || capacity->item(1, 3)->text() != "Unknown" || capacity->item(1, 8)->text() != "unknown"
             || !capacity->item(1, 6)->text().startsWith("Partial at snapshot:")) return 32;
         if (capacity->item(2, 6)->text() != "Current" || capacity->item(2, 7)->text() != "ready"
+            || capacity->item(2, 8)->text() != "available"
             || capacity->item(3, 3)->text() != "0" || capacity->item(3, 6)->text() != "Current"
-            || capacity->item(3, 7)->text() != "unavailable") return 33;
+            || capacity->item(3, 7)->text() != "unavailable" || capacity->item(3, 8)->text() != "unavailable") return 33;
         for (int row : {4, 7, 8})
-            if (capacity->item(row, 3)->text() != "Unknown" || capacity->item(row, 6)->text() != "Unknown") return 34;
+            if (capacity->item(row, 3)->text() != "Unknown" || capacity->item(row, 6)->text() != "Unknown"
+                || capacity->item(row, 8)->text() != "unknown") return 34;
         for (int row : {5, 6})
-            if (capacity->item(row, 3)->text() != "42" || capacity->item(row, 6)->text() != "Stale") return 35;
+            if (capacity->item(row, 3)->text() != "Unknown" || capacity->item(row, 6)->text() != "Stale"
+                || capacity->item(row, 8)->text() != "unknown") return 35;
+        auto *accounts = window.findChild<QTableWidget *>("accounts");
+        if (!accounts || accounts->rowCount() != 1) return 77;
+        for (int column : {5, 6, 7})
+            if (accounts->item(0, column)->text() != "Unknown") return 78;
+        auto *integrations = window.findChild<QTableWidget *>("integrations");
+        if (!integrations || !until([&] { return integrations->rowCount() == 1; })
+            || !integrations->item(0, 2)->text().contains("mechanism: implemented")
+            || !integrations->item(0, 2)->text().contains("evidence: unobserved")
+            || !integrations->item(0, 2)->text().contains("evidence: synthetic_only")
+            || integrations->item(0, 2)->text().contains("proof")
+            || integrations->item(0, 5)->text() != "No"
+            || integrations->item(0, 6)->text() != "unobserved") return 79;
         auto *snapshotNotice = window.findChild<QLabel *>("snapshotNotice");
         auto *runtimeNotice = window.findChild<QLabel *>("runtimeSelection");
         if (!snapshotNotice || !runtimeNotice || !until([&] {
@@ -535,6 +558,8 @@ int main(int argc, char **argv) {
             || readinessRequests != beforeSnapshotFailureReadiness) return 39;
         for (int row = 0; row < capacity->rowCount(); ++row)
             if (capacity->item(row, 6)->text() != "Stale: snapshot refresh failed") return 40;
+        for (int row = 2; row < capacity->rowCount(); ++row)
+            if (capacity->item(row, 3)->text() != "Unknown" || capacity->item(row, 8)->text() != "unknown") return 80;
         bool staleReadinessReappeared = false;
         const auto staleRows = QObject::connect(table->model(), &QAbstractItemModel::rowsInserted,
             &window, [&] { staleReadinessReappeared = true; });
@@ -826,9 +851,7 @@ int main(int argc, char **argv) {
         // Read a retained installed catalog, then request removal once for each
         // actual pending-safe-detach reason. Neither result means removed.
         pendingRemovalFixture = true;
-        QTableWidget *catalog = nullptr;
-        for (auto *candidate : window.findChildren<QTableWidget *>())
-            if (candidate->columnCount() == 5 && candidate->horizontalHeaderItem(1)->text() == "Installed") catalog = candidate;
+        auto *catalog = window.findChild<QTableWidget *>("integrations");
         refresh->click();
         if (!catalog || !until([&] { return catalog->rowCount() == 1; })) return 60;
         catalog->selectRow(0);
@@ -866,6 +889,9 @@ int main(int argc, char **argv) {
         if (!accounts || !routes || !capacity || !refresh || !until([&] {
                 return accounts->rowCount() == 2 && routes->rowCount() == 2 && capacity->rowCount() == 5;
             })) return 64;
+        if (accounts->item(0, 5)->text() != "verified" || accounts->item(0, 6)->text() != "unknown"
+            || accounts->item(0, 7)->text() != "failed" || accounts->item(1, 5)->text() != "unknown"
+            || accounts->item(1, 6)->text() != "verified" || accounts->item(1, 7)->text() != "unknown") return 81;
         const auto inspect = [&](QTableWidget *view, int row, const char *buttonName, const char *dialogName) {
             view->selectRow(row);
             auto *button = window.findChild<QPushButton *>(buttonName);

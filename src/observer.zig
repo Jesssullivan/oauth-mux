@@ -782,6 +782,7 @@ test "Codex windows retain percentages and feature scope independently of usage 
         } else if (eql(observation.resource.scope, "codex:feature:codex-reviews")) {
             try std.testing.expectEqual(domain.ObservationStatus.unavailable, observation.status);
             try std.testing.expectEqual(@as(f64, 0), observation.remaining);
+            try std.testing.expectEqual(domain.CapacityState.unavailable, domain.redactedObservationView(observation, 4000).capacity);
         }
     }
     try std.testing.expectEqual(@as(usize, 3), windows);

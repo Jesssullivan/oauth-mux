@@ -181,10 +181,10 @@ pub fn redactedObservationView(observation: Observation, now: i64) RedactedObser
         .freshness = freshness,
         .capacity = if (!current)
             .unknown
-        else if (observation.remaining == 0)
-            .exhausted
         else if (observation.status == .unavailable)
             .unavailable
+        else if (observation.remaining == 0)
+            .exhausted
         else
             .available,
     };
@@ -1584,7 +1584,7 @@ test "redacted observation freshness and capacity never promote unknown or stale
         .{ .status = .unknown, .remaining = 0, .now = 10, .freshness = .unknown, .capacity = .unknown, .numeric = false },
         .{ .status = .ready, .remaining = 0, .now = 50, .freshness = .stale, .capacity = .unknown, .numeric = false },
         .{ .status = .ready, .remaining = 0, .now = 10, .freshness = .current, .capacity = .exhausted, .numeric = true },
-        .{ .status = .unavailable, .remaining = 5, .now = 10, .freshness = .current, .capacity = .unavailable, .numeric = true },
+        .{ .status = .unavailable, .remaining = 0, .now = 10, .freshness = .current, .capacity = .unavailable, .numeric = true },
         .{ .status = .ready, .remaining = 5, .now = 10, .freshness = .current, .capacity = .available, .numeric = true },
     };
     for (cases) |case| {

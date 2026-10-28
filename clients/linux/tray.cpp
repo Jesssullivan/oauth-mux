@@ -122,8 +122,6 @@ QJsonArray capacityRows(const QJsonArray &records, bool connected,
             const bool complete = record.value("complete").toBool();
             record.insert("freshness", complete ? "Complete at snapshot"
                 : QString("Partial at snapshot: %1 unknown or stale buckets").arg(record.value("unknown_buckets").toInteger()));
-            if (!complete && record.value("buckets").toInteger() == 0)
-                record.insert("remaining", QJsonValue());
         } else if (!record.contains("freshness")) {
             const auto expiry = record.value("expires_at");
             const auto observed = record.value("observed_at");
@@ -135,8 +133,19 @@ QJsonArray capacityRows(const QJsonArray &records, bool connected,
                 || observed.toInteger() > now || start.toInteger() > now
                 ? "Unknown" : expiry.toInteger() <= now || end.toInteger() <= now ? "Stale" : "Current");
         }
-        if (record.value("freshness").toString() == "Unknown" || record.value("status").toString() == "unknown")
-            record.insert("remaining", QJsonValue());
+        const auto remaining = record.value("remaining");
+        const auto complete = record.value("complete");
+        const auto status = record.value("status").toString();
+        QString capacity = "unknown";
+        if (complete.isBool()) {
+            if (complete.toBool() && remaining.isDouble()) capacity = remaining.toDouble() == 0 ? "exhausted" : "available";
+        } else if (record.value("freshness").toString() == "Current" && remaining.isDouble()) {
+            if (status == "unavailable") capacity = "unavailable";
+            else if (status == "ready") capacity = remaining.toDouble() == 0 ? "exhausted" : "available";
+        }
+        if (!record.value("capacity").isString()) record.insert("capacity", capacity);
+        if ((complete.isBool() && !complete.toBool()) || (!complete.isBool() && record.value("freshness").toString() != "Current")
+            || !remaining.isDouble()) record.insert("remaining", QJsonValue());
         result.append(record);
     }
     return result;
@@ -259,7 +268,8 @@ QJsonArray integrationRows(const QJsonObject &result) {
         QStringList capabilities, limitations;
         for (const auto &capability : adapter.value("capabilities").toArray()) {
             const auto item = capability.toObject();
-            capabilities.append(item.value("name").toString() + " (" + item.value("proof").toString() + ")");
+            capabilities.append(item.value("name").toString() + " (mechanism: " + item.value("mechanism").toString()
+                + "; evidence: " + item.value("evidence").toString() + ")");
             limitations.append(item.value("name").toString() + ": " + item.value("limitation").toString());
         }
         adapter.insert("capability", capabilities.join("; "));
@@ -382,7 +392,7 @@ OmuxTray::OmuxTray(QString socketPath, bool startConnections, bool explicitSocke
     setupVerify_->setEnabled(false);
     actions->addStretch();
     tabs->addTab(setupPage, "Setup");
-    accounts_ = makeTable({"Account", "Provider", "Type", "Lifecycle", "ID"});
+    accounts_ = makeTable({"Account", "Provider", "Type", "Lifecycle", "ID", "Grant evidence", "Entitlement", "Readiness"});
     accounts_->setObjectName("accounts");
     tabs->addTab(page(accounts_, &actions), "Accounts");
     button(actions, "Account details", this, [this] { showDetails(accounts_); })->setObjectName("accountDetails");
@@ -421,11 +431,11 @@ OmuxTray::OmuxTray(QString socketPath, bool startConnections, bool explicitSocke
     tabs->addTab(page(grants_, &actions), "Grants");
     actions->addWidget(new QLabel("Authorization metadata only. Provider validity and custody authorization are independent."));
 
-    capacity_ = makeTable({"Provider", "Resource", "Scope", "Remaining", "Unit", "Window", "Freshness", "Observation status"});
+    capacity_ = makeTable({"Provider", "Resource", "Scope", "Remaining", "Unit", "Window", "Freshness", "Observation status", "Capacity", "Provenance", "Observed"});
     capacity_->setObjectName("capacityObservations");
     tabs->addTab(page(capacity_, &actions), "Capacity");
     button(actions, "Resource details", this, [this] { showDetails(capacity_); })->setObjectName("resourceDetails");
-    auto *capacityNote = new QLabel("Totals describe retained account observations, not request eligibility. Only matching units, scopes and windows combine; shared buckets count once. Percentages and provider decisions are not additive quotas. Observation status and freshness remain separate.");
+    auto *capacityNote = new QLabel("Totals describe retained account observations, not request eligibility. Only matching units, scopes and windows combine; shared buckets count once. Percentages and provider decisions are not additive quotas. Observation status and freshness remain separate. Unknown or incomplete capacity is never exhausted.");
     capacityNote->setWordWrap(true);
     actions->addWidget(capacityNote);
 
@@ -447,7 +457,8 @@ OmuxTray::OmuxTray(QString socketPath, bool startConnections, bool explicitSocke
     });
     actions->addStretch();
 
-    integrations_ = makeTable({"Application", "Installed", "Capability", "Version", "ID"});
+    integrations_ = makeTable({"Application", "Installed", "Capability", "Version", "ID", "Stock support", "Live continuity"});
+    integrations_->setObjectName("integrations");
     auto *integrationPage = page(integrations_, &actions);
     runtimeSelection_ = new QLabel("Runtime selection has not been queried. Native application support remains unproved.");
     runtimeSelection_->setObjectName("runtimeSelection");
@@ -542,7 +553,7 @@ OmuxTray::OmuxTray(QString socketPath, bool startConnections, bool explicitSocke
             message_->setText((client_.hasUncertainOperations() ? client_.uncertaintyMessage() + "\n" : QString())
                 + "Displayed account data may be stale until the service reconnects.");
             fillTable(capacity_, capacityRows(capacityDisplayRows(snapshot_), false),
-                {"provider", "resource.target", "resource.scope", "remaining", "resource.unit", "window", "freshness", "status"});
+                {"provider", "resource.target", "resource.scope", "remaining", "resource.unit", "window", "freshness", "status", "capacity", "provenance", "observed_at"});
             if (changed && tray_.isVisible())
                 tray_.showMessage("Omux service unavailable", "Accounts and routes will refresh after reconnection.");
         } else {
@@ -996,7 +1007,7 @@ void OmuxTray::refresh() {
             setupNotice_->setText("Snapshot refresh failed. Check setup to query readiness separately. "
                 + setupNotice_->property("custodyFeedback").toString());
             fillTable(capacity_, capacityRows(capacityDisplayRows(snapshot_), false, "Stale: snapshot refresh failed"),
-                {"provider", "resource.target", "resource.scope", "remaining", "resource.unit", "window", "freshness", "status"});
+                {"provider", "resource.target", "resource.scope", "remaining", "resource.unit", "window", "freshness", "status", "capacity", "provenance", "observed_at"});
             return;
         }
         applySnapshot(result);
@@ -1088,7 +1099,7 @@ void OmuxTray::applySnapshot(const QJsonObject &snapshot) {
         message_->clear();
     if (client_.hasUncertainOperations()) message_->setText(client_.uncertaintyMessage()
         + (custodyAvailable_ ? QString() : "\nCredential custody is unavailable; the action outcome cannot be resolved."));
-    fillTable(accounts_, snapshot.value("accounts").toArray(), {"label", "identity.provider", "account_type", "lifecycle", "id"});
+    fillTable(accounts_, snapshot.value("accounts").toArray(), {"label", "identity.provider", "account_type", "lifecycle", "id", "evidence.grant", "evidence.entitlement", "evidence.readiness"});
     fillTable(sources_, snapshot.value("sources").toArray(), {"label", "provider", "kind", "status", "id"});
     if (!acquisitionSourceSelection_.isEmpty()) {
         for (int row=0;row<sources_->rowCount();++row)
@@ -1099,7 +1110,7 @@ void OmuxTray::applySnapshot(const QJsonObject &snapshot) {
     updateMutationControls();
     fillTable(grants_, snapshot.value("grants").toArray(), {"account_id", "credential_kind", "ownership", "purposes", "audience", "provider_expires_at", "custody_expires_at", "generation"});
     fillTable(capacity_, capacityRows(capacityDisplayRows(snapshot), connected_ && custodyAvailable_),
-              {"provider", "resource.target", "resource.scope", "remaining", "resource.unit", "window", "freshness", "status"});
+              {"provider", "resource.target", "resource.scope", "remaining", "resource.unit", "window", "freshness", "status", "capacity", "provenance", "observed_at"});
     fillTable(bindings_, snapshot.value("bindings").toArray(), {"application", "session_id", "account_id", "in_flight", "id"});
     fillTable(leases_, snapshot.value("leases").toArray(), {"binding_id", "account_id", "purpose", "started_at", "expires_at", "route_generation"});
     fillTable(operations_, snapshot.value("jobs").toArray(), {"kind", "status", "account_id", "id"});
@@ -1117,7 +1128,7 @@ void OmuxTray::applySnapshot(const QJsonObject &snapshot) {
                 integrationPaths_.insert(record.value("adapter").toString(), record.value("config_path").toString());
             }
             fillTable(integrations_, integrations,
-                      {"adapter", "installed", "capability", "version", "id"});
+                      {"adapter", "installed", "capability", "version", "id", "stock_application_support", "live_continuity"});
         } else {
             runtimeSelection_->setText("Integration status refresh failed; displayed integration rows are retained. Runtime selection is unverified. " + error);
             message_->setText((client_.hasUncertainOperations() ? client_.uncertaintyMessage() + "\n" : QString())

@@ -4,56 +4,6 @@ import Combine
 import Foundation
 import ServiceManagement
 
-struct StateRow: Identifiable {
-    let id: String
-    let value: JSONValue
-    func text(_ field: String) -> String {
-        if field == "status", value["complete"].boolean != nil { return "—" }
-        if field == "label", value["label"].string == "" { return value["id"].string ?? "Unnamed" }
-        if field == "resource.target", value.at(field).string == "" { return value["resource"]["kind"].display }
-        if field == "resource.unit", value.at(field).string == "custom" { return value["resource"]["unit_name"].display }
-        if field == "window", value["window"] == .null,
-           let start = value["window_start"].number, let end = value["window_end"].number {
-            let formatter = ISO8601DateFormatter()
-            return formatter.string(from: Date(timeIntervalSince1970: start)) + " — "
-                + formatter.string(from: Date(timeIntervalSince1970: end))
-        }
-        if field == "freshness", value["freshness"] == .null {
-            if let complete = value["complete"].boolean {
-                return complete ? "Complete at snapshot" : "Partial at snapshot: \(value["unknown_buckets"].display) unknown or stale buckets"
-            }
-            let now = Date().timeIntervalSince1970
-            guard let status = value["status"].string, ["ready", "unavailable"].contains(status),
-                  let observed = value["observed_at"].number, let expiry = value["expires_at"].number,
-                  let start = value["window_start"].number, let end = value["window_end"].number,
-                  observed <= now, start <= now else { return "Unknown" }
-            return expiry <= now || end <= now ? "Stale" : "Current"
-        }
-        if field == "capacity" {
-            if let explicit = value["capacity"].string { return explicit }
-            if let complete = value["complete"].boolean {
-                guard complete, let remaining = value["remaining"].number else { return "unknown" }
-                return remaining == 0 ? "exhausted" : "available"
-            }
-            guard text("freshness") == "Current", let status = value["status"].string,
-                  let remaining = value["remaining"].number else { return "unknown" }
-            if remaining == 0 { return "exhausted" }
-            if status == "unavailable" { return "unavailable" }
-            return status == "ready" ? "available" : "unknown"
-        }
-        if field == "remaining", text("freshness") == "Unknown" { return "Unknown" }
-        if field == "remaining", value["complete"].boolean == false,
-           value["buckets"].number == 0 { return "Unknown" }
-        if field.hasSuffix("_at"), let timestamp = value.at(field).number {
-            return ISO8601DateFormatter().string(from: Date(timeIntervalSince1970: timestamp))
-        }
-        if case .array(let elements) = value.at(field) {
-            return elements.isEmpty ? "Unknown" : elements.map(\.display).joined(separator: ", ")
-        }
-        return value.at(field).display
-    }
-}
-
 @MainActor
 final class DaemonStore: ObservableObject {
     @Published private(set) var snapshot: JSONValue = .object([:])
@@ -220,19 +170,7 @@ final class DaemonStore: ObservableObject {
     }
 
     private func validRedactedAccount(_ account: JSONValue) -> Bool {
-        guard case .object = account,
-              let id = account["id"].string, !id.isEmpty,
-              let lifecycle = account["lifecycle"].string, ["active", "paused", "draining"].contains(lifecycle),
-              case .object(let identity) = account["identity"],
-              identity["provider"]?.string != nil, identity["verified"]?.boolean != nil,
-              Set(identity.keys).isDisjoint(with: ["issuer", "subject", "tenant"]) else { return false }
-        let evidence = account["evidence"]
-        if evidence == .null { return true }
-        guard case .object = evidence else { return false }
-        return ["grant", "entitlement", "readiness"].allSatisfy {
-            guard let state = evidence[$0].string else { return false }
-            return ["unknown", "verified", "failed"].contains(state)
-        }
+        (try? RedactedAccount.parse(account)) != nil
     }
 
     private func applyCustodyHealth(_ health: JSONValue) throws {
