@@ -33,6 +33,14 @@ class LeaseBoundaries(unittest.TestCase):
                 try: yield state,checkout,lease
                 finally: lease.close()
 
+    def test_cache_lineage_is_fresh_without_changing_receipt_family(self):
+        selected = tree.policy({'execution': {}})
+        self.assertEqual(tree.FAMILY, 'fixed-retained-sdk-tree-dependency-state-v1')
+        self.assertEqual(tree.CACHE_FAMILY, 'fixed-retained-sdk-tree-dependency-state-v2')
+        self.assertEqual(selected['artifact_family'], tree.CACHE_FAMILY)
+        self.assertNotEqual(selected['artifact_family'], tree.FAMILY)
+        self.assertEqual(selected['execution']['source_convenience_symlinks'], 'ignore')
+
     def test_actual_boot_role_is_bounded_stable_and_drains_before_return(self):
         with tempfile.TemporaryDirectory(dir=os.environ["TEST_TMPDIR"]) as temporary:
             path=Path(temporary)/'boot-id';path.write_bytes(b'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa\n');path.chmod(0o444)

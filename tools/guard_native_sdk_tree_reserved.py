@@ -27,6 +27,9 @@ COHORTS = {PRODUCER: ['test', TARGET], SOURCE_PROFILE: ['test',
     '//tools:codex_native_siwc_catalog_tree_source_test',
     '//tools:codex_native_siwc_catalog_tree_source_producer']}
 FAMILY = 'fixed-retained-sdk-tree-dependency-state-v1'
+# A fresh dependency lineage leaves the unclean v1 failure state untouched.
+# Receipt/evidence grammar stays FAMILY; no prior bytes become SDK authority.
+CACHE_FAMILY = 'fixed-retained-sdk-tree-dependency-state-v2'
 LAYOUT = 'tools/codex_native_retained_sdk_tree_materialized/sdk-tree-public'
 MEMORY, TASKS, CPU = kernel.MEMORY, kernel.TASKS, kernel.CPU
 Witness, WorkloadWitness = kernel.Witness, kernel.WorkloadWitness
@@ -69,7 +72,7 @@ def policy(profile):
     require(type(profile) is dict and type(profile.get('execution')) is dict)
     # Exact checkout/toolchain/isolation still enter stable_fingerprint. Only
     # these two declared cohorts share the namespace; epochs are evidence.
-    return {**profile,'artifact_family':FAMILY,'cohorts':COHORTS,
+    return {**profile,'artifact_family':CACHE_FAMILY,'cohorts':COHORTS,
         'execution':{**profile['execution'],'source_convenience_symlinks':'ignore'}}
 
 
