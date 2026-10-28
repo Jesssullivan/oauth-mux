@@ -129,7 +129,7 @@ class PairTests(unittest.TestCase):
 
     def test_actual_selected_producer_clock_source_terminal_xml_and_marker_joins(self):
         result=self.produce();receipt=json.loads((self.fixture.outputs/'receipt.json').read_bytes())
-        epoch='00000000-0000-0000-0000-000000000001';parent=pair.current.PUBLIC[0]+'/'+epoch
+        epoch='00000000-0000-0000-0000-000000000001';parent='/declared/execution'+'/'+epoch
         fixture=authority_fixtures.CurrentAuthorityTest('runTest');outer=fixture.outer()
         outer['profile']=pair.current.admission.PAIR
         outer['current_home_manager_artifact_reservation']=pair.current.admission.projection(pair.current.admission.PAIR,
@@ -198,7 +198,7 @@ class PairTests(unittest.TestCase):
             path=root/'source.pack';data=path.read_bytes()
             f.write(path,data[:-1]+bytes([data[-1]^1]));meta['packSha256']=pair.sha(path.read_bytes())
         metadata=pair.source_pack.encoded(meta);f.write(root/'source-pack.json',metadata)
-        epoch='00000000-0000-0000-0000-000000000010';parent=pair.source_pack.STATE+'/'+epoch
+        epoch='00000000-0000-0000-0000-000000000010';parent='/declared/home-manager-state/'+epoch
         marker={'scope':'finite-paired-source-acquisition','receiptSha256':old.PAIR_SHA,
             'evaluationExecuted':False,'activation':'unproved','packedSourceSha256':meta['packSha256'],
             'packedSourceMetadataSha256':pair.sha(metadata)}
@@ -220,8 +220,8 @@ class PairTests(unittest.TestCase):
             'source_commit':'c'*40,'source_dirty':'false','graph_sha256':'d'*64,'verb':'test',
             'targets':[pair.source_pack.TARGET],'test_evidence':{'state':'preserved','sha256':pair.sha(evidence)},
             'output_base':parent+'/output-base','epoch_start_ns':123,'cache_reuse_requested':False,
-            'cache_policy':None,'cache_key':None,'coordination_directory':'/home/jess/.local/state/omux-execution-20261005',
-            'coordination_lock':'/home/jess/.local/state/omux-execution-20261005/execution.lock','limits':caps,
+            'cache_policy':None,'cache_key':None,'coordination_directory':'/declared/home-manager-state',
+            'coordination_lock':'/declared/home-manager-state/execution.lock','limits':caps,
             'observed_properties':{**caps,'PrivateNetwork':'no','PrivateUsers':'no','NoNewPrivileges':'yes',
                 'ProtectControlGroups':'yes','RestrictSUIDSGID':'yes','User':str(os.getuid()),'Group':str(os.getgid())}}
         if mutate_outer is not None:mutate_outer(outer)

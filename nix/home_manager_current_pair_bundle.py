@@ -165,8 +165,8 @@ class PackedSources:
             and outer['graph_sha256']==p['graph_sha256'] and outer['verb']=='test'
             and outer['targets']==[source_pack.TARGET] and outer['test_evidence']['state']=='preserved'
             and outer['output_base']==str(Path(p['receipt']).parent/'output-base')
-            and outer['coordination_directory']=='/home/jess/.local/state/omux-execution-20261005'
-            and outer['coordination_lock']=='/home/jess/.local/state/omux-execution-20261005/execution.lock'
+            and outer['coordination_directory']==str(Path(p['receipt']).parent.parent)
+            and outer['coordination_lock']==str(Path(p['receipt']).parent.parent/'execution.lock')
             and outer['cache_reuse_requested'] is False and outer['cache_policy'] is None
             and outer['cache_key'] is None,'current-pair-source-producer-terminal')
         caps={'MemoryMax':'4294967296','MemorySwapMax':'0','TasksMax':'512','CPUQuotaPerSecUSec':'2s',
@@ -567,8 +567,8 @@ def selected_document(raw):
         and p['source_dirty'] in ('true','false') and all(type(p[k]) is str and re.fullmatch('[0-9a-f]{64}',p[k])
             for k in ('sha256','graph_sha256')),'current-pair-selection-source')
     path=acquired.physical_path(p['receipt']);epoch=Path(path).parent.name
-    require(str(current.uuid.UUID(epoch))==epoch and Path(path).name=='receipt.json'
-        and str(Path(path).parent.parent) in current.PUBLIC,'current-pair-selected-public-epoch')
+    require(str(current.uuid.UUID(epoch))==epoch and Path(path).name=='receipt.json',
+        'current-pair-selected-public-epoch')
     root=acquired.physical_path(row['root']);prefix=str(Path(path).parent/'output-base/execroot/_main/bazel-out')+'/'
     suffix='/testlogs/tools/home_manager_current_pair_reconstruction_producer/test.outputs'
     require(root.startswith(prefix) and root.endswith(suffix)

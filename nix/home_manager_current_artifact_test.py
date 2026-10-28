@@ -111,9 +111,9 @@ class CurrentAuthorityTest(unittest.TestCase):
 
     def test_selection_schema_refuses_foreign_original_receipt(self):
         epoch='00000000-0000-0000-0000-000000000001'
-        producer={'receipt':current.PUBLIC[0]+'/'+epoch+'/receipt.json','sha256':'a'*64,
+        producer={'receipt':'/declared/execution'+'/'+epoch+'/receipt.json','sha256':'a'*64,
             'source_commit':'b'*40,'source_dirty':'false','graph_sha256':'c'*64}
-        row={'root':current.PUBLIC[0]+'/'+epoch+'/output-base/execroot/_main/bazel-out/k8-fastbuild/testlogs/delivery/current_home_manager_artifact/test.outputs/current-home-manager',
+        row={'root':'/declared/execution'+'/'+epoch+'/output-base/execroot/_main/bazel-out/k8-fastbuild/testlogs/delivery/current_home_manager_artifact/test.outputs/current-home-manager',
             'receiptSha256':'d'*64,'inventorySha256':'e'*64,'producer':producer}
         value={'schemaVersion':1,'kind':'omux-current-home-manager-selection-v1','selection':row}
         self.assertEqual(current.selected_document(current.artifact.encoded(value)),row)
@@ -122,7 +122,7 @@ class CurrentAuthorityTest(unittest.TestCase):
 
     def test_actual_producer_reader_source_epoch_terminal_and_log_joins(self):
         epoch='00000000-0000-0000-0000-000000000001'
-        parent=current.PUBLIC[0]+'/'+epoch
+        parent='/declared/execution'+'/'+epoch
         receipt=self.receipt()
         log=current.artifact.encoded({'scope':receipt['kind'],'manifestSha256':receipt['manifestSha256'],
             'narHash':receipt['narHash'],'shipped':False})+b'\n'

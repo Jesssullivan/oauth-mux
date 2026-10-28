@@ -67,7 +67,8 @@ int main(int argc, char **argv) {
     if (!server.listen(socketPath)) return 6;
     if (!QFile::setPermissions(socketPath, QFile::ReadOwner | QFile::WriteOwner)) return 48;
     QJsonValue capability = true;
-    QString transaction(64, '2'), source(64, '3'); const QString account(64, '4');
+    QString transaction(64, '2'), source(64, '3'), account(64, '4');
+    QStringList committedAccounts;
     qint64 revision = 9007199254740993LL, seconds = 600;
     int prepares = 0, authorizations = 0, statuses = 0, withdrawals = 0, browserLaunches = 0, commits = 0;
     int consentDialogYesClicks = 0;
@@ -103,6 +104,8 @@ int main(int argc, char **argv) {
                             && params.value("purpose") == "fresh_openai_siwc_oauth_enrollment" && params.value("operation_id").toString().size() == 64
                             && params.value("expected_revision").toInteger() == revision
                             && raw.contains(QByteArray("\"expected_revision\":") + QByteArray::number(revision)) && seconds >= 1 && seconds <= 3600;
+                        if (!wireValid) std::fprintf(stderr, "siwc_fixture wire rejection method=prepare params=%s revision=%lld\n",
+                            QJsonDocument(params).toJson(QJsonDocument::Compact).constData(), static_cast<long long>(revision));
                         result = {{"transaction_id", transaction}, {"source_id", source}, {"admitted_revision", ++revision}, {"flow_expires_at", QDateTime::currentSecsSinceEpoch() + seconds},
                             {"flow_seconds", seconds}, {"phase", "prepared"}, {"consent_recorded", true}, {"registration", "enrollment_policy"},
                             {"blocked_reason", QJsonValue(QJsonValue::Null)}, {"authorization_available", true}, {"provider_request_initiated", false}, {"grant_activated", false}};
@@ -111,9 +114,12 @@ int main(int argc, char **argv) {
                         ++statuses;
                         wireValid = wireValid && params.size() == 2 && params.value("transaction_id") == transaction
                             && params.value("purpose") == "fresh_openai_siwc_oauth_enrollment" && !params.contains("consent_seconds") && !params.contains("operation_id");
+                        if (!wireValid) std::fprintf(stderr, "siwc_fixture wire rejection method=status params=%s expected_transaction=%s\n",
+                            QJsonDocument(params).toJson(QJsonDocument::Compact).constData(), transaction.toUtf8().constData());
                         if (!custody) result = {{"schema_version", 1}, {"transaction_id", transaction}, {"status", "unknown"}, {"phase", QJsonValue(QJsonValue::Null)},
                             {"custody_available", false}, {"paired_committed", QJsonValue(QJsonValue::Null)}, {"grant_ready", QJsonValue(QJsonValue::Null)}, {"reason", "custody_unavailable"}};
                         else {
+                            if (state == "paired" && !committedAccounts.contains(account)) committedAccounts.append(account);
                             result = {{"schema_version", 1}, {"transaction_id", transaction}, {"revision", revision}, {"status", state}, {"phase", phase},
                                 {"custody_available", true}, {"paired_committed", state == "paired" || state == "retired"}, {"grant_ready", state == "paired" && ready},
                                 {"consent_status", state == "cancelled" ? "withdrawn" : "recorded"}, {"source_id", source}, {"account_id", state == "paired" || state == "retired" ? QJsonValue(account) : QJsonValue(QJsonValue::Null)}};
@@ -126,6 +132,8 @@ int main(int argc, char **argv) {
                         coreCustody = coreCustody && ::getrlimit(RLIMIT_CORE, &core) == 0 && core.rlim_cur == 0 && core.rlim_max == 0;
                         wireValid = wireValid && params.size() == 3 && params.value("purpose") == "fresh_openai_siwc_oauth_enrollment"
                             && params.value("transaction_id") == transaction && params.value("expected_revision").toInteger() == revision && !params.contains("operation_id");
+                        if (!wireValid) std::fprintf(stderr, "siwc_fixture wire rejection method=authorization params=%s revision=%lld\n",
+                            QJsonDocument(params).toJson(QJsonDocument::Compact).constData(), static_cast<long long>(revision));
                         result = {{"authorization_url", authorization()}, {"provider_request_initiated", false}, {"grant_activated", false}};
                     } else if (method == "oauth.enrollment.withdraw.v1") {
                         ++withdrawals; oldWithdrawalOperation = params.value("operation_id").toString();
@@ -305,5 +313,40 @@ int main(int argc, char **argv) {
     if (!until([&] { return snapshot && !preparingClient.hasUncertainOperations(); })
         || !preparingNotice->text().contains("Transaction " + first) || browserLaunches != 2
         || authorizations != 4 || prepares != 4 || withdrawals != 3 || operationReads != 2) return 47;
+    preparingPanel->close(); QApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+    // Two independently consented accounts survive closing and recreating the
+    // thin UI. Neither a new owner nor a later status read withdraws the first.
+    const int withdrawalBaseline = withdrawals;
+    const auto enrollAnother = [&](const QString &id, const QString &sourceID, const QString &accountID,
+            int expectedBrowserLaunches) {
+        transaction = id; source = sourceID; account = accountID;
+        state = "pending"; phase = "prepared"; ready = false;
+        QWidget localParent; OmuxClient localClient(socketPath);
+        SiwcEnrollment local(localClient, &localParent, [&](const QString &profile, const QString &url) {
+            ++browserLaunches; return validateSiwcAuthorization(profile, url);
+        });
+        localClient.connectToDaemon(); if (!until([&] { return localClient.ready(); })) return false;
+        snapshot = false; localClient.request("state.snapshot", {}, [&](const QJsonObject &, const QString &) { snapshot = true; });
+        if (!until([&] { return snapshot; })) return false;
+        local.open(); auto *localPanel = localParent.findChild<QDialog *>("siwcEnrollment");
+        auto *localNotice = localPanel->findChild<QLabel *>("siwcStatus");
+        if (!until([&] { return localNotice->text().contains("Confirm finite consent"); })) return false;
+        localPanel->findChild<QCheckBox *>("siwcConsent")->setChecked(true);
+        localPanel->findChild<QPushButton *>("siwcStart")->click();
+        if (!until([&] { return browserLaunches == expectedBrowserLaunches
+                && localNotice->text().contains("Enrollment pending"); })) return false;
+        state = "paired"; phase = "active"; ready = true;
+        if (!until([&] { return localNotice->text().contains("Request authority is retained")
+                && localNotice->text().contains(accountID); })) return false;
+        localPanel->close(); QApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+        return true;
+    };
+    const QString firstRetained(64, 'd'), secondRetained(64, '1');
+    if (!enrollAnother(QString(64, 'b'), QString(64, 'c'), firstRetained, 3)) return 48;
+    if (!enrollAnother(QString(64, 'e'), QString(64, 'f'), secondRetained, 4)) return 49;
+    if (!committedAccounts.contains(firstRetained) || !committedAccounts.contains(secondRetained)
+        || withdrawals != withdrawalBaseline || prepares != 6 || authorizations != 6) return 50;
+    if (!wireValid || !coreCustody) std::fprintf(stderr, "siwc_fixture final wire_valid=%d core_custody=%d\n",
+        int(wireValid), int(coreCustody));
     return wireValid && coreCustody ? 0 : 39;
 }

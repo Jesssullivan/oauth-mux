@@ -644,16 +644,15 @@ class BundleTests(unittest.TestCase):
             return bundle.evaluate_selection(str(selected), str(self.outputs / "bundle"),
                 str(self.outputs / "receipt.json"), str(self.lock_path), "/declared/native-nix",
                 self.modules, str(self.scratch), deadline=time.monotonic() + 900)
-        with patch.object(bundle, "CONFIG_ROOTS", (str(self.base) + "/",)), self.model_nix():
+        with self.model_nix():
             self.assertTrue(run()["sourceCustodyBeforeAfterMatched"])
         def mutation(*args, **kwargs):
             self.write(selected, raw)  # Equal bytes cannot excuse changed custody.
             return {name: True for name in bundle.evaluator.PREDICATES}
-        with patch.object(bundle, "CONFIG_ROOTS", (str(self.base) + "/",)), self.model_nix(), \
-                patch.object(bundle.evaluator, "evaluate", side_effect=mutation):
+        with self.model_nix(), patch.object(bundle.evaluator, "evaluate", side_effect=mutation):
             with self.assertRaisesRegex(ValueError, "bundle-selection-changed"): run()
         self.write(selected, bundle.encoded({**configuration, "selection": {**row, "bundle_sha256": "0" * 64}}))
-        with patch.object(bundle, "CONFIG_ROOTS", (str(self.base) + "/",)), self.model_nix():
+        with self.model_nix():
             with self.assertRaisesRegex(ValueError, "bundle-selected-scope"): run()
 
     def test_actual_pending_cli_reports_literal_refusal_without_selected_io(self):

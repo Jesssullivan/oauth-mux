@@ -9,6 +9,7 @@ import struct
 import subprocess
 import sys
 import time
+import uuid
 sys.path.insert(0,str(Path(__file__).parent.parent/"tools"))
 import guard_resident_vault_profile as vault
 import guard_resident_enrollment_profile as resident
@@ -107,8 +108,11 @@ def retain(value, metadata_output=None):
         metadata_output.publish(value)
         return
     marker=os.environ.get("OMUX_EXECUTION_GUARD","")
-    require(re.fullmatch(r"/(?:srv/fast-local/jess/state/codex/omux-integrated-execution-20261005|home/jess/.local/state/omux-execution-20261005)/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}",marker) is not None)
-    run=resident.open_directory(Path(marker),private=True)
+    run_path=Path(marker)
+    require(marker.startswith("/") and marker==os.path.normpath(marker) and len(marker)<=4096
+        and not any(c.isspace() or ord(c)<=0x20 or ord(c)==0x7f for c in marker)
+        and str(uuid.UUID(run_path.name))==run_path.name)
+    run=resident.open_directory(run_path,private=True)
     try:
         fd=os.open("resident-vault-metadata.json",os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW|os.O_CLOEXEC,0o600,dir_fd=run)
         with os.fdopen(fd,"w") as output:

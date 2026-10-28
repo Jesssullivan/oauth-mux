@@ -2,10 +2,12 @@
 import hashlib
 import json
 import os
+from pathlib import Path
 import re
 import stat
 import struct
 import sys
+import uuid
 
 import home_manager_acquired_inputs as acquired
 
@@ -15,7 +17,6 @@ SELECT = "omux-acquired-home-manager-source-pack-selection-v1"
 KIND_V2 = "omux-acquired-home-manager-source-pack-v2"
 SELECT_V2 = "omux-acquired-home-manager-source-pack-selection-v2"
 MAX_BYTES = acquired.MAX_FILE_BYTES  # existing private per-file bound, never widened
-STATE = "/home/jess/.local/state/omux-home-manager-prefetch-20261006"
 TARGET = "//tools:home_manager_acquisition_producer"
 SHA = re.compile("[0-9a-f]{64}")
 FIELDS = ("schemaVersion", "kind", "packSha256", "packBytes", "pairReceiptSha256", "pairInventorySha256")
@@ -63,14 +64,15 @@ def selection(raw):
         and all(type(p[key]) is str and SHA.fullmatch(p[key]) for key in ("sha256", "graph_sha256")),
         "selection-producer")
     root = acquired.physical_path(row["root"])
-    prefix = STATE + "/"
-    require(root.startswith(prefix), "selection-state")
-    parts = root[len(prefix):].split("/")
-    require(len(parts) == 11 and re.fullmatch("[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", parts[0])
-        and parts[1:5] == ["output-base", "execroot", "_main", "bazel-out"]
-        and re.fullmatch("[A-Za-z0-9_.-]+", parts[5])
-        and parts[6:] == ["testlogs", "tools", "home_manager_acquisition_producer", "test.outputs", "home-manager-pair"]
-        and p["receipt"] == STATE + "/" + parts[0] + "/receipt.json", "selection-namespace")
+    receipt = acquired.physical_path(p["receipt"])
+    epoch = Path(receipt).parent
+    require(receipt == p["receipt"] and str(uuid.UUID(epoch.name)) == epoch.name
+        and Path(receipt).name == "receipt.json", "selection-state")
+    prefix = str(epoch / "output-base/execroot/_main/bazel-out") + "/"
+    suffix = "/testlogs/tools/home_manager_acquisition_producer/test.outputs/home-manager-pair"
+    require(root.startswith(prefix) and root.endswith(suffix)
+        and re.fullmatch("[A-Za-z0-9_.-]+", root[len(prefix):-len(suffix)]) is not None,
+        "selection-namespace")
     return row
 
 

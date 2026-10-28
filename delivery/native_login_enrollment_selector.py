@@ -28,9 +28,7 @@ def pin(value,width=64):
     require(type(value) is str and re.fullmatch("[0-9a-f]{"+str(width)+"}",value))
 
 def execution_root(root,home):
-    require(root == home/".local/state/omux-execution-20261005"
-        or root.parent == Path("/srv/fast-local/jess/state/codex")
-        and re.fullmatch("omux-[a-z0-9-]+",root.name))
+    require(root == canonical(str(root)) and re.fullmatch("omux-[a-z0-9-]+",root.name))
 
 def validate_template(value,home):
     home = canonical(str(home))

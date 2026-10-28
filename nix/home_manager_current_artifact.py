@@ -17,8 +17,6 @@ sys.path.insert(0, str(Path(__file__).absolute().parent.parent / 'tools'))
 import guard_current_home_manager_artifact_reserved as admission
 import guard_native_seed_plan_reserved as kernel
 
-PUBLIC = ('/home/jess/.local/state/omux-execution-20261005',
-          '/srv/fast-local/jess/state/codex/omux-integrated-execution-20261005')
 TARGET = '//delivery:current_home_manager_artifact'
 FIELDS = {'schemaVersion','kind','sourceRevision','sourceDirty','graphSha256','originalEntryMonotonicNs',
     'originalDeadlineMonotonicNs','archiveSha256','archiveBytes','manifestSha256','narHash','narSize','system',
@@ -45,8 +43,8 @@ def selected_document(raw):
         and all(type(producer[key]) is str and re.fullmatch('[0-9a-f]{64}',producer[key])
                 for key in ('sha256','graph_sha256')),'current-hm-selection-source')
     path=acquired.physical_path(producer['receipt']); epoch=Path(path).parent.name
-    require(str(uuid.UUID(epoch))==epoch and Path(path).name=='receipt.json'
-        and str(Path(path).parent.parent) in PUBLIC,'current-hm-producer-public-epoch')
+    require(str(uuid.UUID(epoch))==epoch and Path(path).name=='receipt.json',
+        'current-hm-producer-public-epoch')
     root=acquired.physical_path(selection['root'])
     prefix=str(Path(path).parent/'output-base/execroot/_main/bazel-out')+'/'
     suffix='/testlogs/delivery/current_home_manager_artifact/test.outputs/current-home-manager'

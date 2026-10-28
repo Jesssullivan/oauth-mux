@@ -39,8 +39,6 @@ SOURCE_WRAPPER = {"epoch": "e3b9e0bc-f473-49f5-be46-4f23e2776a1f",
                   "controllerExit": 3, "workloadExit": 3, "descendantsEmpty": True,
                   "producerSeconds": 617.128,
                   "controllerReceiptSha256": "3356a5660fd73954d33253ec929957c4c47212036280de6c2a4de2ce6eb566f0"}
-CONFIG_ROOTS = ("/home/jess/.local/state/omux-execution-20261005/",
-                "/srv/fast-local/jess/state/codex/omux-integrated-execution-20261005/")
 require = acquired.require
 encoded = acquisition.encoded
 sha = acquisition.sha
@@ -105,8 +103,8 @@ def selected_bundle(configuration):
     row = configuration["selection"]
     acquired.fields(row, ("root", "bundle_sha256", "receipt_sha256"))
     root = row["root"]
-    require(type(root) is str and len(root) <= 4096
-            and root.startswith(CONFIG_ROOTS)
+    require(type(root) is str and len(root) <= 4096 and root != "/"
+            and root == acquired.physical_path(root)
             and all(part not in ("", ".", "..") for part in root.split("/")[1:])
             and not any(char in root for char in ("\\", "\n", "\r", "\t", " ", ":", "\x00")),
             "bundle-selection-root")
