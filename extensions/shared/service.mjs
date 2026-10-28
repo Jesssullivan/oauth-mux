@@ -17,10 +17,7 @@ const REQUEST_ID = /^[A-Za-z0-9._:-]{1,64}$/;
 function sourceContext(source, adapter) {
   const context = { storeId: source.storeId };
   if (Object.hasOwn(source, "firstPartyDomain")) context.firstPartyDomain = source.firstPartyDomain;
-  if (Object.hasOwn(source, "partitionKey")) {
-    if (Object.hasOwn(source.partitionKey ?? {}, "hasCrossSiteAncestor")) throw new AcquisitionError("invalid_source_metadata");
-    context.partitionKey = source.partitionKey;
-  }
+  if (Object.hasOwn(source, "partitionKey")) context.partitionKey = source.partitionKey;
   return validateBrowserContext(context, adapter);
 }
 
@@ -189,7 +186,7 @@ export class BrowserService {
         const adapter = getAdapter(entry.adapter, { allowFixture: this.allowFixture });
         const context = sourceContext(entry, adapter);
         sourceIds.add(entry.sourceId);
-        contexts.add(JSON.stringify([entry.adapter, context.storeId, context.firstPartyDomain ?? "", context.partitionKey?.topLevelSite ?? null]));
+        contexts.add(JSON.stringify([entry.adapter, context.storeId, context.firstPartyDomain ?? "", context.partitionKey?.topLevelSite ?? null, context.partitionKey?.hasCrossSiteAncestor ?? null]));
       } catch { throw new AcquisitionError("invalid_source_metadata"); }
     }
     if (sourceIds.size !== entries.length || contexts.size !== entries.length) throw new AcquisitionError("invalid_source_metadata");

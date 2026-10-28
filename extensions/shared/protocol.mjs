@@ -56,17 +56,18 @@ export function validateBrowserContext(context, adapter) {
   if ((context.firstPartyDomain ?? "") !== adapter.browserContext.firefoxFirstPartyDomain) fail("wrong_cookie_partition");
   if (adapter.browserContext.partition === "unpartitioned" && Object.hasOwn(context, "partitionKey")) fail("wrong_cookie_partition");
   if (adapter.browserContext.partition === "origin") {
-    if (!Object.hasOwn(context, "partitionKey")) fail("wrong_cookie_partition");
-    fields(context.partitionKey, ["topLevelSite", "hasCrossSiteAncestor"], ["topLevelSite"]);
+    if (!Object.hasOwn(context, "partitionKey") || typeof adapter.browserContext.hasCrossSiteAncestor !== "boolean") fail("wrong_cookie_partition");
+    fields(context.partitionKey, ["topLevelSite", "hasCrossSiteAncestor"], ["topLevelSite", "hasCrossSiteAncestor"]);
     if (exactOrigin(context.partitionKey.topLevelSite) !== adapter.origin) fail("wrong_cookie_partition");
-    optional(context.partitionKey, "hasCrossSiteAncestor", boolean);
+    boolean(context.partitionKey.hasCrossSiteAncestor);
+    if (context.partitionKey.hasCrossSiteAncestor !== adapter.browserContext.hasCrossSiteAncestor) fail("wrong_cookie_partition");
   }
   return context;
 }
 
 export function selectedBrowserContext(storeId, adapter) {
   const context = { storeId, firstPartyDomain: adapter.browserContext.firefoxFirstPartyDomain };
-  if (adapter.browserContext.partition === "origin") context.partitionKey = { topLevelSite: adapter.origin };
+  if (adapter.browserContext.partition === "origin") context.partitionKey = { topLevelSite: adapter.origin, hasCrossSiteAncestor: adapter.browserContext.hasCrossSiteAncestor };
   return validateBrowserContext(context, adapter);
 }
 
@@ -76,7 +77,7 @@ export function sameBrowserContext(first, second, adapter) {
   if (first.storeId !== second.storeId || (first.firstPartyDomain ?? "") !== (second.firstPartyDomain ?? "")) return false;
   const firstPartition = Object.hasOwn(first, "partitionKey");
   if (firstPartition !== Object.hasOwn(second, "partitionKey")) return false;
-  return !firstPartition || first.partitionKey.topLevelSite === second.partitionKey.topLevelSite;
+  return !firstPartition || (first.partitionKey.topLevelSite === second.partitionKey.topLevelSite && first.partitionKey.hasCrossSiteAncestor === second.partitionKey.hasCrossSiteAncestor);
 }
 
 function validateCookie(cookie, adapter, context) {
@@ -96,7 +97,7 @@ function validateCookie(cookie, adapter, context) {
   if (Object.hasOwn(cookie, "partitionKey")) {
     fields(cookie.partitionKey, ["topLevelSite", "hasCrossSiteAncestor"], ["topLevelSite"]);
     optional(cookie.partitionKey, "hasCrossSiteAncestor", boolean);
-    if (cookie.partitionKey.topLevelSite !== context.partitionKey.topLevelSite || (context.partitionKey.hasCrossSiteAncestor !== undefined && cookie.partitionKey.hasCrossSiteAncestor !== context.partitionKey.hasCrossSiteAncestor)) fail("wrong_cookie_partition");
+    if (cookie.partitionKey.topLevelSite !== context.partitionKey.topLevelSite || cookie.partitionKey.hasCrossSiteAncestor !== context.partitionKey.hasCrossSiteAncestor) fail("wrong_cookie_partition");
   }
 }
 

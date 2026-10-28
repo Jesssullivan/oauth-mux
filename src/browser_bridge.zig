@@ -38,6 +38,7 @@ pub const Policy = struct {
     renewal_authority: []const u8,
     browser_bound: bool,
     partition: Partition,
+    has_cross_site_ancestor: bool,
     firefox_first_party_domain: []const u8,
     cookies: []const CookieRule,
     storage_keys: []const []const u8,
@@ -70,6 +71,7 @@ pub fn policy(adapter: Adapter) Policy {
         .renewal_authority = "external",
         .browser_bound = false,
         .partition = .unpartitioned,
+        .has_cross_site_ancestor = false,
         .firefox_first_party_domain = "",
         .cookies = if (adapter == .fixture) &fixture_cookies else &.{},
         .storage_keys = if (adapter == .fixture) &fixture_storage else &.{},
@@ -222,7 +224,9 @@ fn verifyBrowserContext(value: std.json.Value, declaration: Policy) Error!Browse
         try fields(partition_value, &.{"topLevelSite"}, &.{"hasCrossSiteAncestor"});
         const top_level = try string(try member(partition_value, "topLevelSite"));
         if (!std.mem.eql(u8, top_level, declaration.origin)) return error.InvalidCookieScope;
-        result.partition_key = .{ .top_level_site = top_level, .has_cross_site_ancestor = if (partition_value.object.get("hasCrossSiteAncestor")) |v| try boolean(v) else null };
+        const ancestor = if (partition_value.object.get("hasCrossSiteAncestor")) |v| try boolean(v) else null;
+        if (declaration.partition == .origin and (ancestor == null or ancestor.? != declaration.has_cross_site_ancestor)) return error.InvalidCookieScope;
+        result.partition_key = .{ .top_level_site = top_level, .has_cross_site_ancestor = ancestor };
     }
     return result;
 }
@@ -689,7 +693,7 @@ test "capsule cannot expand audience, cookie, partition, storage or renewal auth
 
 test "partition keys require absence or one exact object across native validation" {
     const allocator = std.testing.allocator;
-    const malformed = [_][]const u8{ "null", "\"https://fixture.invalid\"", "\"\"", "{}", "[]", "0", "{\"topLevelSite\":\"https://other.invalid\"}", "{\"topLevelSite\":\"https://fixture.invalid\",\"hasCrossSiteAncestor\":\"false\"}" };
+    const malformed = [_][]const u8{ "null", "\"https://fixture.invalid\"", "\"\"", "{}", "[]", "0", "{\"topLevelSite\":\"https://other.invalid\"}", "{\"topLevelSite\":\"https://fixture.invalid\"}", "{\"topLevelSite\":\"https://fixture.invalid\",\"hasCrossSiteAncestor\":true}", "{\"topLevelSite\":\"https://fixture.invalid\",\"hasCrossSiteAncestor\":\"false\"}" };
     for (malformed) |partition| {
         const cookie_replacement = try std.fmt.allocPrint(allocator, "\"expirationDate\":2000,\"partitionKey\":{s}", .{partition});
         defer allocator.free(cookie_replacement);

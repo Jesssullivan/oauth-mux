@@ -131,7 +131,7 @@ test("grant authority stays external and purpose-limited, with bounded provider 
 });
 
 test("cookies and storage retain declared scope and reject source mixing", () => {
-  const partitionedAdapter = { ...adapter, browserContext: { partition: "origin", firefoxFirstPartyDomain: "fixture.invalid" } };
+  const partitionedAdapter = { ...adapter, browserContext: { partition: "origin", firefoxFirstPartyDomain: "fixture.invalid", hasCrossSiteAncestor: false } };
   const partitioned = cookie({ partitionKey: { topLevelSite: adapter.origin, hasCrossSiteAncestor: false }, firstPartyDomain: "fixture.invalid" });
   const withPartition = overrides => capsule({ context: { storeId: "container-4", firstPartyDomain: "fixture.invalid", partitionKey: { topLevelSite: adapter.origin, hasCrossSiteAncestor: false } }, ...overrides });
   assert.throws(() => validateCapsule(capsule({ cookies: [partitioned] }), adapter), fails("wrong_cookie_partition"));
@@ -178,7 +178,7 @@ test("unpartitioned acquisition queries only declared cookies and filters unrela
 });
 
 test("partitioned Firefox acquisition explicitly supplies adapter-declared partition and FPI context", async () => {
-  const partitionedAdapter = { ...adapter, browserContext: { partition: "origin", firefoxFirstPartyDomain: "fixture.invalid" } };
+  const partitionedAdapter = { ...adapter, browserContext: { partition: "origin", firefoxFirstPartyDomain: "fixture.invalid", hasCrossSiteAncestor: false } };
   const good = cookie({ partitionKey: { topLevelSite: adapter.origin, hasCrossSiteAncestor: false }, firstPartyDomain: "fixture.invalid" });
   let queried = false;
   const captured = await acquireGrant({ adapter: partitionedAdapter, storeId: "container-4", browserKind: "firefox", now: () => 1000, readStorage: async () => [], cookies: { async getAll(query) {
@@ -193,9 +193,12 @@ test("partitioned Firefox acquisition explicitly supplies adapter-declared parti
   } } });
   assert.equal(queried, true);
   assert.deepEqual(captured.cookies, [good]);
-  await assert.rejects(acquireGrant({ adapter: partitionedAdapter, storeId: "container-4", browserKind: "firefox", now: () => 1000, readStorage: async () => [], cookies: { async getAll() {
-    return [cookie({ partitionKey: { topLevelSite: adapter.origin, hasCrossSiteAncestor: "false" }, firstPartyDomain: "fixture.invalid" })];
-  } } }));
+  assert.equal(captured.context.partitionKey.hasCrossSiteAncestor, false);
+  for (const partitionKey of [{ topLevelSite: adapter.origin }, { topLevelSite: adapter.origin, hasCrossSiteAncestor: true }, { topLevelSite: adapter.origin, hasCrossSiteAncestor: "false" }]) {
+    await assert.rejects(acquireGrant({ adapter: partitionedAdapter, storeId: "container-4", browserKind: "firefox", now: () => 1000, readStorage: async () => [], cookies: { async getAll() {
+      return [cookie({ partitionKey, firstPartyDomain: "fixture.invalid" })];
+    } } }));
+  }
 });
 
 test("session cookies preserve unknown expiry without fabricating validity", async () => {
