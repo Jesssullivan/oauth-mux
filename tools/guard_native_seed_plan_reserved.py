@@ -209,13 +209,16 @@ def open_chain(path):
 
 class Witness:
     """Freeze named kernel object/initial direct processes, not installed software."""
+    def remaining(self, *, cleanup=False):
+        return remaining(self.entry,self.deadline,cleanup=cleanup)
+
     def __init__(self, entry, deadline):
         self.entry,self.deadline = entry,deadline
         self.resources,self.processes,self.bounds,self.samples = [],[],None,0
         self.directory,self.chain = None,[]
         self.path = cgroup_path(os.getuid())
         try:
-            remaining(entry,deadline)
+            self.remaining()
             self.chain = open_chain(self.path)
             self.resources.extend(row[1] for row in self.chain)
             self.directory = self.chain[-1][1]
@@ -263,7 +266,7 @@ class Witness:
 
     @diagnostic_method("resident-sample")
     def observe(self, *, cleanup=False):
-        remaining(self.entry,self.deadline,cleanup=cleanup)
+        self.remaining(cleanup=cleanup)
         require(self.directory is not None)
         self.check_directory()
         values = kernel_bounds({name:self.read(name) for name in
@@ -277,7 +280,7 @@ class Witness:
         current = self.read("pids.current")
         require(re.fullmatch(r"[0-9]{1,2}",current) and 0<int(current)<=int(values["pids.max"]))
         self.check_directory()
-        remaining(self.entry,self.deadline,cleanup=cleanup)
+        self.remaining(cleanup=cleanup)
         self.bounds=values
         self.samples=min(self.samples+1,65535)
         return {"scope":"sampled-fixed-default-cgroup-kernel-reservation-v1",
@@ -306,6 +309,9 @@ class WorkloadWitness:
     close = Witness.close
     memory, tasks, cpu = MEMORY, TASKS, CPU
 
+    def remaining(self, *, cleanup=False):
+        return remaining(self.entry,self.deadline,cleanup=cleanup)
+
     def admitted_profile(self, profile):
         return profile in WORKLOAD_PROFILES
 
@@ -324,7 +330,7 @@ class WorkloadWitness:
             require(re.fullmatch(r"omux-execution-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}[.]service",self.unit)
                 and pin.path==Path("/sys/fs/cgroup")/actual["ControlGroup"].lstrip("/")
                 and pin.path.name==self.unit)
-            remaining(entry,deadline)
+            self.remaining()
             self.chain=open_chain(pin.path)
             self.resources.extend(row[1] for row in self.chain)
             self.directory=self.chain[-1][1]
@@ -356,12 +362,12 @@ class WorkloadWitness:
     @diagnostic_method("worker-alive")
     def alive(self):
         self.proc_exit_pending = False
-        remaining(self.entry,self.deadline)
+        self.remaining()
         require(self.directory is not None)
         exited=bool(diagnostic_call("worker-pidfd-readiness", poll.select, [self.pidfd], [], [], 0)[0])
         named=self.check_directory(exited)
         if not named:
-            remaining(self.entry,self.deadline)
+            self.remaining()
             return False
         values=self.check_bounds()
         if not exited:
@@ -382,7 +388,7 @@ class WorkloadWitness:
                 if named:
                     self.check_bounds()  # Preserve the admitted frozen cap tuple.
                 self.check_directory(True)
-                remaining(self.entry,self.deadline)
+                self.remaining()
                 return False
             self.check_process()
             rows=diagnostic_call("worker-membership", self.read, "cgroup.procs").splitlines()
@@ -392,7 +398,7 @@ class WorkloadWitness:
             current=self.read("pids.current")
             require(re.fullmatch(r"[1-9][0-9]{0,2}",current) and int(current)<=self.tasks)
         self.check_directory(exited)
-        remaining(self.entry,self.deadline)
+        self.remaining()
         self.bounds=values
         return not exited
 
@@ -438,7 +444,7 @@ class WorkloadWitness:
         require(actual.get("Id")==self.unit and actual.get("InvocationID")==self.invocation
             and actual.get("ExecMainPID")==str(self.pid) and actual.get("RemainAfterExit")=="yes")
         group="/"+str(self.pin.path.relative_to("/sys/fs/cgroup"))
-        remaining(self.entry,self.deadline,cleanup=True)
+        self.remaining(cleanup=True)
         exited=bool(poll.select([self.pidfd],[],[],0)[0])
         named=self.check_directory(exited)
         if named:
@@ -455,7 +461,7 @@ class WorkloadWitness:
             require(named and state=="populated" and actual.get("MainPID")==str(self.pid)
                 and actual.get("ControlGroup")==group and not exited and process(self.pid)==self.worker)
         self.check_directory(exited)
-        remaining(self.entry,self.deadline,cleanup=True)
+        self.remaining(cleanup=True)
 
     @diagnostic_method("terminal-result")
     def terminal(self, actual):
@@ -481,13 +487,13 @@ class WorkloadWitness:
         self.proc_exit_confirmation = "deadline-refused"
         if clock() >= deadline:
             return 124
-        remaining(self.entry, self.deadline)
+        self.remaining()
         self.proc_exit_confirmation = "manager-query-refused"
         actual = diagnostic_call("terminal-manager-readback", readback)
         self.proc_exit_confirmation = "deadline-refused"
         if clock() >= deadline:
             return 124
-        remaining(self.entry, self.deadline)
+        self.remaining()
         self.proc_exit_confirmation = "manager-terminal-refused"
         if actual.get("ActiveState") not in ("active", "inactive", "failed"):
             raise ReservationValueError("proc-exit-manager")
@@ -503,7 +509,7 @@ class WorkloadWitness:
             self.check_bounds()
         self.check_directory(True)
         self.proc_exit_confirmation = "deadline-refused"
-        remaining(self.entry, self.deadline)
+        self.remaining()
         if clock() >= deadline:
             return 124
         self.proc_exit_confirmation = "verified-terminal"

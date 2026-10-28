@@ -3900,7 +3900,9 @@ def _main(argv, admission_resources, retirement_resources):
         raise ValueError('systemd-run must match native closure')
     environment = {'OMUX_BAZEL_BOOTSTRAP_CLOSURE': str(bootstrap), 'JAVA_HOME': str(java)}
     if seed_selected:
-        seed_reservation = seed_reserved.Witness(delivery_entry_monotonic_ns,delivery_entry_deadline_ns)
+        seed_reservation = (seed_reserved.Witness(delivery_entry_monotonic_ns,delivery_entry_deadline_ns,
+            profile=args.profile) if args.profile == 'native-sdk-carrier-seal-reserved' else
+            seed_reserved.Witness(delivery_entry_monotonic_ns,delivery_entry_deadline_ns))
         admission_resources.callback(seed_reservation.close)
     if resident_settings:
         resident_input = resident_dispatch.admit(resident_settings,args,Path.cwd(),control,delivery_entry_deadline_ns)

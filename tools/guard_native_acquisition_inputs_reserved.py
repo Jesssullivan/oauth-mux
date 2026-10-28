@@ -67,8 +67,6 @@ COHORTS = {
 }
 PROFILES = tuple(COHORTS)
 MEMORY, TASKS, CPU = kernel.MEMORY, kernel.TASKS, kernel.CPU
-Witness = kernel.Witness
-WorkloadWitness = kernel.WorkloadWitness
 monitor = kernel.monitor
 cleanup_retained = kernel.cleanup_retained
 release_worker = kernel.release_worker
@@ -102,6 +100,23 @@ def remaining(entry, deadline, *, cleanup=False, profile=None):
     left = bound - now
     require(left > 0)
     return left / 10**9
+
+
+class _ProfileWitnessClock:
+    def remaining(self, *, cleanup=False):
+        return remaining(self.entry, self.deadline, cleanup=cleanup, profile=self.profile)
+
+
+class Witness(_ProfileWitnessClock, kernel.Witness):
+    def __init__(self, entry, deadline, *, profile=None):
+        self.profile = profile
+        super().__init__(entry, deadline)
+
+
+class WorkloadWitness(_ProfileWitnessClock, kernel.WorkloadWitness):
+    def __init__(self, profile, entry, deadline, pin, actual, original_pid, original_ticks):
+        self.profile = profile
+        super().__init__(profile, entry, deadline, pin, actual, original_pid, original_ticks)
 
 
 def runtime_seconds(entry, deadline):

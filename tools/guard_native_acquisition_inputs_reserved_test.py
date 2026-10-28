@@ -271,7 +271,9 @@ class AdmissionModels(unittest.TestCase):
                 with self.assertRaises(ValueError): source.remaining(entry,deadline,cleanup=True,profile=profile)
 
     def test_shared_kernel_caps_and_projection_never_invent_input_or_sdk_proof(self):
-        for name in ("Witness","WorkloadWitness","monitor","cleanup_retained","release_worker"):
+        self.assertTrue(issubclass(source.Witness,kernel.Witness))
+        self.assertTrue(issubclass(source.WorkloadWitness,kernel.WorkloadWitness))
+        for name in ("monitor","cleanup_retained","release_worker"):
             self.assertIs(getattr(source,name),getattr(kernel,name))
         caps=source.properties(guard.PROPERTIES)
         self.assertEqual((caps["MemoryMax"],caps["TasksMax"],caps["CPUQuotaPerSecUSec"]),
@@ -365,6 +367,51 @@ class AdmissionModels(unittest.TestCase):
                 source.remaining(entry, deadline, profile=source.SDK_CARRIER_SEAL)
         with self.assertRaises(ValueError):
             source.envelope(entry, entry + 1200 * 10**9, source.SDK_CARRIER_SEAL)
+
+    def test_carrier_seal_and_nonseal_witness_constructors_use_scoped_envelopes(self):
+        entry = 100 * 10**9
+        unit = "omux-execution-11111111-1111-4111-8111-111111111111.service"
+        actual = {"Id": unit, "InvocationID": "a" * 32, "ActiveState": "active",
+            "RemainAfterExit": "yes", "MainPID": "4242", "ExecMainPID": "4242",
+            "ControlGroup": "/system.slice/" + unit}
+        pin = SimpleNamespace(path=Path("/sys/fs/cgroup") / actual["ControlGroup"].lstrip("/"),
+            identity=(1, 2))
+        chain = [(pin.path, -1, (1, 2, 3))]
+        with patch.object(kernel.time, "monotonic_ns", return_value=entry), \
+                patch.object(kernel, "cgroup_path", return_value=pin.path), \
+                patch.object(kernel, "open_chain", return_value=chain), \
+                patch.object(kernel.os, "pidfd_open", return_value=-2), \
+                patch.object(kernel, "process", return_value=(777,)), \
+                patch.object(kernel.poll, "select", return_value=([], [], [])), \
+                patch.object(kernel.Witness, "members", return_value=(4242,)), \
+                patch.object(kernel.Witness, "observe", return_value={}), \
+                patch.object(kernel.WorkloadWitness, "alive", return_value=True), \
+                patch.object(kernel.resident, "close_owned_resources", return_value=None):
+            for profile, seconds in ((source.SDK_CARRIER_SEAL, 3660),
+                                     (source.SDK_CARRIER_METADATA, 1200)):
+                deadline = entry + seconds * 10**9
+                with self.subTest(profile=profile, seconds=seconds):
+                    reservation = source.Witness(entry, deadline, profile=profile)
+                    worker = source.WorkloadWitness(profile, entry, deadline, pin, actual, 4242, 777)
+                    self.assertEqual(reservation.entry, entry)
+                    self.assertEqual(worker.deadline, deadline)
+                    if profile == source.SDK_CARRIER_SEAL:
+                        with patch.object(kernel.time, "monotonic_ns",
+                                return_value=entry + 3600 * 10**9):
+                            self.assertEqual(reservation.remaining(cleanup=True), 60)
+                            self.assertEqual(worker.remaining(cleanup=True), 60)
+                            with self.assertRaises(ValueError): reservation.remaining()
+                            with self.assertRaises(ValueError): worker.remaining()
+                    reservation.close()
+                    worker.close()
+            for profile, seconds in ((source.SDK_CARRIER_SEAL, 1200),
+                                     (source.SDK_CARRIER_METADATA, 3660)):
+                with self.subTest(refused_profile=profile, seconds=seconds):
+                    deadline = entry + seconds * 10**9
+                    with self.assertRaises(ValueError):
+                        source.Witness(entry, deadline, profile=profile)
+                    with self.assertRaises(ValueError):
+                        source.WorkloadWitness(profile, entry, deadline, pin, actual, 4242, 777)
 
     def test_carrier_deadline_or_extra_target_refuses_before_graph_and_dispatch(self):
         for profile in (source.SDK_CARRIER_SEAL, source.SDK_CARRIER_METADATA):
