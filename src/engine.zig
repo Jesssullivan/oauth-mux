@@ -64,26 +64,6 @@ const sql_api = @import("c");
 
 pub const Channel = control.Channel;
 const Policy = struct { sticky_routes: bool = true, warm_alternatives: bool = true };
-const PublicAccountView = struct {
-    id: []const u8,
-    label: []const u8,
-    account_type: []const u8,
-    lifecycle: domain.AccountLifecycle,
-    identity: struct { provider: []const u8, verified: bool },
-    source_ids: []const []const u8,
-};
-
-fn publicAccountView(account: domain.Account) PublicAccountView {
-    return .{
-        .id = account.id,
-        .label = account.label,
-        .account_type = account.account_type,
-        .lifecycle = account.lifecycle,
-        .identity = .{ .provider = account.identity.provider, .verified = account.identity.verified },
-        .source_ids = account.source_ids,
-    };
-}
-
 // Durable, secret-free owner of an issued native copy. A surviving intent is
 // uncertainty after restart, never permission to recreate or replay its lease.
 const NativeSourceRotationIntent = struct {
@@ -6568,6 +6548,7 @@ pub const Engine = struct {
         }
         if (builtin.is_test and eql(method, "fixture.applicationReadinessCustodyFault")) return self.applicationReadinessCustodyFaultForTest(allocator, request, channel);
         if (builtin.is_test and eql(method, "fixture.applicationReadinessPoisoned")) return self.applicationReadinessPoisonedForTest(allocator, request, channel);
+        if (builtin.is_test and eql(method, "fixture.snapshotEvidence")) return self.snapshotEvidenceForTest(allocator, request, channel);
         if (eql(method, application_readiness.method)) {
             if (channel != .control) return error.WrongChannel;
             return self.applicationReadiness(allocator, request);
@@ -7223,10 +7204,133 @@ pub const Engine = struct {
         return error.MethodNotFound;
     }
 
+    fn snapshotEvidenceForTest(self: *Engine, allocator: std.mem.Allocator, request: control.Request, channel: Channel) ![]u8 {
+        if (!builtin.is_test) return error.TestOnly;
+        if (channel != .adapter or !eql(try self.authenticate(request.params), "enrollment")) return error.WrongPurpose;
+        const stage = try control.string(request.params, "stage");
+        if (eql(stage, "seed-missing")) {
+            const captured_at = self.now();
+            _ = try self.state.connectSource(.{ .id = "opaque-source", .kind = .oauth, .provider = "github", .authorized_at = captured_at - 100 });
+            for ([_][]const u8{ "opaque-account-a", "opaque-account-b" }, 0..) |account_id, index| {
+                _ = try self.state.enroll(.{
+                    .account_id = account_id,
+                    .source_id = "opaque-source",
+                    .identity = .{ .provider = "github", .issuer = "https://github.com", .subject = if (index == 0) "private-subject-a" else "private-subject-b", .verified = true },
+                }, captured_at - 100);
+            }
+            _ = try self.state.addGrant(.{
+                .id = "opaque-grant-a",
+                .account_id = "opaque-account-a",
+                .source_id = "opaque-source",
+                .credential_kind = .oauth_access,
+                .ownership = .omux,
+                .purposes = &.{.request},
+                .audience = "https://github.com",
+            });
+            _ = try self.state.addGrant(.{
+                .id = "opaque-grant-b",
+                .account_id = "opaque-account-b",
+                .source_id = "opaque-source",
+                .credential_kind = .browser_bound,
+                .purposes = &.{.request},
+                .audience = "https://github.com",
+            });
+            try self.persist(&.{});
+        } else if (eql(stage, "ready")) {
+            try self.persist(&.{
+                .{ .put = .{ .context = .{ .account_id = "opaque-account-a", .grant_id = "opaque-grant-a", .generation = 1, .purpose = "request", .scope = "https://github.com" }, .plaintext = "synthetic-grant-a", .renewal_owner = .omux } },
+                .{ .put = .{ .context = .{ .account_id = "opaque-account-b", .grant_id = "opaque-grant-b", .generation = 1, .purpose = "request", .scope = "https://github.com" }, .plaintext = "synthetic-grant-b", .renewal_owner = .external } },
+            });
+        } else if (eql(stage, "detach")) {
+            try self.state.detachSource("opaque-source");
+            try self.persist(&.{});
+        } else if (eql(stage, "reconnect")) {
+            _ = try self.state.connectSource(.{ .id = "opaque-source", .kind = .oauth, .provider = "github", .authorized_at = self.now() - 100 });
+            try self.persist(&.{});
+        } else if (eql(stage, "mismatch")) {
+            self.state.grants.items[0].generation = 2;
+        } else if (eql(stage, "match")) {
+            self.state.grants.items[0].generation = 1;
+        } else if (eql(stage, "refresh")) {
+            const rotation = try self.db.?.beginRotation(.{
+                .key_id = self.db.?.key_id,
+                .account_id = "opaque-account-a",
+                .grant_id = "opaque-grant-a",
+                .generation = 1,
+                .purpose = "request",
+                .scope = "https://github.com",
+            }, "snapshot-refresh");
+            if (!rotation.may_issue) return error.UnexpectedRenewalReplay;
+        } else if (eql(stage, "quarantine")) {
+            try self.db.?.quarantineRotation("snapshot-refresh");
+        } else return error.InvalidParams;
+        return control.success(allocator, request.id, .{ .revision = self.revision });
+    }
+
+    fn grantEvidence(self: *Engine, grant: domain.Grant, captured_at: i64) !domain.EvidenceState {
+        switch (grant.status) {
+            .ready => {},
+            .refreshing => return .unknown,
+            .invalid, .quarantined => return .failed,
+        }
+        if (grant.credential_kind == .oauth_refresh) return .failed;
+        var request_purpose = false;
+        for (grant.purposes) |purpose| if (purpose == .request) {
+            request_purpose = true;
+            break;
+        };
+        if (!request_purpose) return .failed;
+        if (grant.provider_expires_at) |expiry| if (expiry <= captured_at) return .failed;
+        if (grant.custody_expires_at) |expiry| if (expiry <= captured_at) return .failed;
+        var source: ?domain.Source = null;
+        for (self.state.sources.items) |candidate| if (eql(candidate.id, grant.source_id)) {
+            source = candidate;
+            break;
+        };
+        const authorized_source = source orelse return .failed;
+        if (authorized_source.status == .disconnected or authorized_source.authorized_at > captured_at or
+            (authorized_source.authorized_until != null and authorized_source.authorized_until.? <= captured_at)) return .failed;
+        if (grant.credential_kind == .browser_bound and authorized_source.status != .connected) return .failed;
+        const db = if (self.db) |*store| store else return .unknown;
+        if (self.poisoned or db.poisoned) return .unknown;
+        const held = (try db.readGrantStatus(grant.account_id, grant.id)) orelse return .unknown;
+        if (held.generation != grant.generation) return .failed;
+        return switch (held.state) {
+            .ready => .verified,
+            .refreshing => .unknown,
+            .quarantined => .failed,
+        };
+    }
+
+    fn accountEvidence(self: *Engine, account: domain.Account, captured_at: i64) !domain.AccountEvidence {
+        var grant: domain.EvidenceState = .failed;
+        for (self.state.grants.items) |candidate| {
+            if (!eql(candidate.account_id, account.id)) continue;
+            switch (try self.grantEvidence(candidate, captured_at)) {
+                .verified => {
+                    grant = .verified;
+                    break;
+                },
+                .unknown => grant = .unknown,
+                .failed => {},
+            }
+        }
+        return .{
+            .grant = grant,
+            .entitlement = .unknown,
+            .readiness = if (account.lifecycle != .active or !account.identity.verified or grant == .failed) .failed else .unknown,
+        };
+    }
+
     fn publicSnapshot(self: *Engine, allocator: std.mem.Allocator, id: std.json.Value) ![]u8 {
-        const accounts = try allocator.alloc(PublicAccountView, self.state.accounts.items.len);
+        const captured_at = self.now();
+        const revision = self.revision;
+        const accounts = try allocator.alloc(domain.RedactedAccountView, self.state.accounts.items.len);
         defer allocator.free(accounts);
-        for (self.state.accounts.items, accounts) |account, *view| view.* = publicAccountView(account);
+        for (self.state.accounts.items, accounts) |account, *view| view.* = domain.redactedAccountView(account, try self.accountEvidence(account, captured_at));
+        const observations = try allocator.alloc(domain.RedactedObservationView, self.state.observations.items.len);
+        defer allocator.free(observations);
+        for (self.state.observations.items, observations) |observation, *view| view.* = domain.redactedObservationView(observation, captured_at);
         const PublicDescription = struct { source_id: []const u8, provider: []const u8, label: []const u8, path: []const u8 };
         const descriptions = try allocator.alloc(PublicDescription, self.descriptions.items.len);
         defer allocator.free(descriptions);
@@ -7236,7 +7340,21 @@ pub const Engine = struct {
             .label = description.label,
             .path = description.path,
         };
-        const Capacity = struct { provider: []const u8, issuer: []const u8, complete: bool, resource: domain.Resource, window_start: i64, window_end: i64, remaining: f64, limit: ?f64, buckets: usize, unknown_buckets: usize };
+        const Capacity = struct {
+            provider: []const u8,
+            issuer: []const u8,
+            complete: bool,
+            resource: domain.Resource,
+            window_start: i64,
+            window_end: i64,
+            remaining: ?f64,
+            limit: ?f64,
+            buckets: usize,
+            unknown_buckets: usize,
+            observed_at: ?i64,
+            expires_at: ?i64,
+            capacity: domain.CapacityState,
+        };
         var capacities: std.ArrayList(Capacity) = .empty;
         defer capacities.deinit(allocator);
         for (self.state.observations.items) |observation| {
@@ -7247,13 +7365,27 @@ pub const Engine = struct {
                 break;
             };
             if (seen) continue;
-            const aggregate = self.state.aggregate(account.identity.provider, account.identity.issuer, observation.resource, observation.window_start, observation.window_end, self.now());
-            try capacities.append(allocator, .{ .provider = account.identity.provider, .issuer = account.identity.issuer, .complete = aggregate.complete, .resource = observation.resource, .window_start = observation.window_start, .window_end = observation.window_end, .remaining = aggregate.remaining, .limit = aggregate.limit, .buckets = aggregate.buckets, .unknown_buckets = aggregate.unknown_buckets });
+            const aggregate = domain.redactedAggregationView(self.state.aggregate(account.identity.provider, account.identity.issuer, observation.resource, observation.window_start, observation.window_end, captured_at));
+            try capacities.append(allocator, .{
+                .provider = account.identity.provider,
+                .issuer = account.identity.issuer,
+                .complete = aggregate.complete,
+                .resource = observation.resource,
+                .window_start = observation.window_start,
+                .window_end = observation.window_end,
+                .remaining = aggregate.remaining,
+                .limit = aggregate.limit,
+                .buckets = aggregate.buckets,
+                .unknown_buckets = aggregate.unknown_buckets,
+                .observed_at = aggregate.observed_at,
+                .expires_at = aggregate.expires_at,
+                .capacity = aggregate.capacity,
+            });
         }
         return control.success(allocator, id, .{
             .protocol_version = control.protocol_version,
-            .revision = self.revision,
-            .captured_at = self.now(),
+            .revision = revision,
+            .captured_at = captured_at,
             .custody_available = !self.poisoned,
             .accounts = accounts,
             .sources = self.state.sources.items,
@@ -7270,7 +7402,7 @@ pub const Engine = struct {
             .leases = self.state.leases.items,
             .bindings = self.state.bindings.items,
             .jobs = self.state.jobs.items,
-            .observations = self.state.observations.items,
+            .observations = observations,
             .capacity = capacities.items,
             .policy = self.policy,
         });
@@ -10805,6 +10937,186 @@ test "public snapshots exclude retained native source authority and private loca
     try std.testing.expectEqualStrings("/fixture/declared-legacy", try control.string(descriptions.array.items[1], "path"));
 }
 
+test "public snapshot projects independent evidence fresh observations and grouped capacity" {
+    const allocator = std.testing.allocator;
+    const Json = struct {
+        fn number(value: std.json.Value) f64 {
+            return switch (value) {
+                .integer => |integer| @floatFromInt(integer),
+                .float => |float_number| float_number,
+                else => unreachable,
+            };
+        }
+    };
+    var threaded = std.Io.Threaded.init(allocator, .{});
+    defer threaded.deinit();
+    var current: Engine = .{
+        .allocator = allocator,
+        .io = threaded.io(),
+        .state_dir = try allocator.dupe(u8, "/fixture/no-service"),
+        .state = domain.State.init(allocator),
+        .observers = observer.Coordinator.init(allocator),
+        .requests = request_authority.Ledger.init(allocator, 4096),
+        .mutations = try mutation_authority.Ledger.init(allocator, 4096),
+        .admission = snapshot_admission.Ledger.init(allocator),
+        .native_owners = native_owner.Ledger.init(allocator),
+        .metrics = reliability.Recorder.init(0, .{ .evidence = .synthetic }),
+    };
+    defer {
+        current.release();
+        allocator.free(current.state_dir);
+    }
+    const now = current.now();
+    _ = try current.state.connectSource(.{ .id = "opaque-source", .kind = .oauth, .provider = "github", .authorized_at = now - 100 });
+    for ([_][]const u8{ "opaque-account-a", "opaque-account-b" }, 0..) |account_id, index| {
+        _ = try current.state.enroll(.{
+            .account_id = account_id,
+            .source_id = "opaque-source",
+            .identity = .{ .provider = "github", .issuer = "https://issuer.example", .subject = if (index == 0) "private-subject-a" else "private-subject-b", .tenant = "private-tenant", .verified = true },
+        }, now - 100);
+    }
+    try current.state.pause("opaque-account-b", true);
+    _ = try current.state.addGrant(.{
+        .id = "opaque-grant-a",
+        .account_id = "opaque-account-a",
+        .source_id = "opaque-source",
+        .credential_kind = .oauth_access,
+        .purposes = &.{.request},
+        .audience = "https://github.com",
+    });
+    try current.state.observe(.{
+        .account_id = "opaque-account-a",
+        .resource = .{ .kind = "model", .target = "native-denied" },
+        .bucket_id = "",
+        .remaining = 0,
+        .window_start = now - 1,
+        .window_end = now + 60,
+        .observed_at = now,
+        .expires_at = now + 60,
+        .status = .unavailable,
+        .provenance = .native_application,
+    });
+    try current.state.observe(.{
+        .account_id = "opaque-account-a",
+        .resource = .{ .kind = "model", .target = "stale" },
+        .bucket_id = "opaque-stale",
+        .remaining = 42,
+        .limit = 100,
+        .window_start = now - 3600,
+        .window_end = now + 3600,
+        .observed_at = now - 100,
+        .expires_at = now - 1,
+        .provenance = .provider_api,
+    });
+    try current.state.observe(.{
+        .account_id = "opaque-account-a",
+        .resource = .{ .kind = "model", .target = "future-window" },
+        .bucket_id = "opaque-future-window",
+        .remaining = 42,
+        .window_start = now + 60,
+        .window_end = now + 3600,
+        .observed_at = now,
+        .expires_at = now + 120,
+        .provenance = .provider_api,
+    });
+    try current.state.observe(.{
+        .account_id = "opaque-account-a",
+        .resource = .{ .kind = "model", .target = "future-observation" },
+        .bucket_id = "opaque-future-observation",
+        .remaining = 42,
+        .window_start = now - 60,
+        .window_end = now + 60,
+        .observed_at = now + 60,
+        .expires_at = now + 120,
+        .provenance = .provider_api,
+    });
+    for ([_]struct { account_id: []const u8, remaining: f64 }{
+        .{ .account_id = "opaque-account-a", .remaining = 20 },
+        .{ .account_id = "opaque-account-b", .remaining = 10 },
+    }) |row| try current.state.observe(.{
+        .account_id = row.account_id,
+        .resource = .{ .kind = "api-calls", .target = "shared", .scope = "fixture:shared" },
+        .bucket_id = "opaque-shared-bucket",
+        .remaining = row.remaining,
+        .limit = 100,
+        .window_start = now - 60,
+        .window_end = now + 60,
+        .observed_at = now,
+        .expires_at = now + 120,
+        .provenance = .provider_api,
+    });
+    try current.state.observe(.{
+        .account_id = "opaque-account-a",
+        .resource = .{ .kind = "api-calls", .target = "incomplete", .scope = "fixture:incomplete" },
+        .bucket_id = "opaque-incomplete-bucket",
+        .remaining = 7,
+        .limit = 100,
+        .window_start = now - 60,
+        .window_end = now + 60,
+        .observed_at = now,
+        .expires_at = now + 120,
+        .provenance = .provider_api,
+    });
+
+    const revision = current.revision;
+    const bytes = try current.publicSnapshot(allocator, .null);
+    defer allocator.free(bytes);
+    for ([_][]const u8{ "private-subject", "private-tenant", "access_token", "refresh_token", "password", "cookie" }) |forbidden| {
+        try std.testing.expect(std.mem.indexOf(u8, bytes, forbidden) == null);
+    }
+    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, bytes, .{});
+    defer parsed.deinit();
+    const result = control.get(parsed.value, "result").?;
+    try std.testing.expectEqual(@as(i64, @intCast(revision)), control.get(result, "revision").?.integer);
+    const accounts = control.get(result, "accounts").?.array.items;
+    try std.testing.expectEqual(@as(usize, 2), accounts.len);
+    const evidence_a = control.get(accounts[0], "evidence").?;
+    const evidence_b = control.get(accounts[1], "evidence").?;
+    try std.testing.expectEqualStrings("unknown", try control.string(evidence_a, "grant"));
+    try std.testing.expectEqualStrings("unknown", try control.string(evidence_a, "readiness"));
+    try std.testing.expectEqualStrings("failed", try control.string(evidence_b, "grant"));
+    try std.testing.expectEqualStrings("failed", try control.string(evidence_b, "readiness"));
+    for (accounts) |account| {
+        try std.testing.expectEqual(@as(usize, 2), control.get(account, "identity").?.object.count());
+        try std.testing.expectEqualStrings("unknown", try control.string(control.get(account, "evidence").?, "entitlement"));
+    }
+
+    const observations = control.get(result, "observations").?.array.items;
+    try std.testing.expectEqual(@as(usize, 7), observations.len);
+    try std.testing.expectEqualStrings("unavailable", try control.string(observations[0], "capacity"));
+    try std.testing.expectEqual(@as(f64, 0), Json.number(control.get(observations[0], "remaining").?));
+    for (observations[1..4]) |observation| {
+        try std.testing.expect(control.get(observation, "remaining").? == .null);
+        try std.testing.expect(control.get(observation, "limit").? == .null);
+        try std.testing.expectEqualStrings("unknown", try control.string(observation, "capacity"));
+    }
+    try std.testing.expectEqualStrings("stale", try control.string(observations[1], "freshness"));
+    try std.testing.expectEqualStrings("unknown", try control.string(observations[2], "freshness"));
+    try std.testing.expectEqualStrings("unknown", try control.string(observations[3], "freshness"));
+
+    const capacity = control.get(result, "capacity").?.array.items;
+    try std.testing.expectEqual(@as(usize, 6), capacity.len);
+    const shared = capacity[4];
+    try std.testing.expectEqualStrings("github", try control.string(shared, "provider"));
+    try std.testing.expectEqualStrings("https://issuer.example", try control.string(shared, "issuer"));
+    try std.testing.expectEqualStrings("shared", try control.string(control.get(shared, "resource").?, "target"));
+    try std.testing.expectEqual(@as(i64, now - 60), control.get(shared, "window_start").?.integer);
+    try std.testing.expectEqual(@as(i64, now + 60), control.get(shared, "window_end").?.integer);
+    try std.testing.expect(control.get(shared, "complete").?.bool);
+    try std.testing.expectEqual(@as(i64, 1), control.get(shared, "buckets").?.integer);
+    try std.testing.expectEqual(@as(f64, 10), Json.number(control.get(shared, "remaining").?));
+    try std.testing.expectEqualStrings("available", try control.string(shared, "capacity"));
+    try std.testing.expect(control.get(shared, "observed_at").? != .null);
+    try std.testing.expect(control.get(shared, "expires_at").? != .null);
+    const incomplete = capacity[5];
+    try std.testing.expect(!control.get(incomplete, "complete").?.bool);
+    try std.testing.expectEqual(@as(i64, 1), control.get(incomplete, "buckets").?.integer);
+    try std.testing.expectEqual(@as(i64, 1), control.get(incomplete, "unknown_buckets").?.integer);
+    try std.testing.expect(control.get(incomplete, "remaining").? == .null);
+    try std.testing.expect(control.get(incomplete, "limit").? == .null);
+    try std.testing.expectEqualStrings("unknown", try control.string(incomplete, "capacity"));
+}
+
 test "native import joins actual source lifecycle with retained consent and fresh context" {
     const allocator = std.testing.allocator;
     var threaded = std.Io.Threaded.init(allocator, .{});
@@ -12135,6 +12447,112 @@ test "actor state survives restart and control cannot materialize credentials" {
     try std.testing.expect(std.mem.indexOf(u8, snapshot, "access_token") == null);
 }
 
+test "dispatch snapshots preserve revision and join independent custody evidence" {
+    const allocator = std.testing.allocator;
+    const Fixture = struct {
+        fn assertRevision(current: *Engine, expected: u64) !void {
+            for ([_][]const u8{ "state.snapshot", "accounts.list", "sources.list", "usage.summary", "events.watch" }) |method| {
+                var reply = try reopenTestReply(current, method, .control);
+                defer reply.deinit();
+                const result = control.get(reply.value, "result") orelse return error.UnexpectedRpcFailure;
+                try std.testing.expectEqual(@as(i64, @intCast(expected)), control.get(result, "revision").?.integer);
+            }
+        }
+
+        fn assertEvidence(current: *Engine, index: usize, grant: []const u8, readiness: []const u8) !void {
+            var reply = try reopenTestReply(current, "state.snapshot", .control);
+            defer reply.deinit();
+            const result = control.get(reply.value, "result") orelse return error.UnexpectedRpcFailure;
+            const account = control.get(result, "accounts").?.array.items[index];
+            const evidence = control.get(account, "evidence").?;
+            try std.testing.expectEqualStrings(grant, try control.string(evidence, "grant"));
+            try std.testing.expectEqualStrings("unknown", try control.string(evidence, "entitlement"));
+            try std.testing.expectEqualStrings(readiness, try control.string(evidence, "readiness"));
+        }
+
+        fn stage(current: *Engine, stage_name: []const u8) !void {
+            var capability = try current.capabilityForTest("enrollment");
+            defer std.crypto.secureZero(u8, &capability);
+            const payload = try std.json.Stringify.valueAlloc(allocator, .{
+                .jsonrpc = "2.0",
+                .id = 1,
+                .method = "fixture.snapshotEvidence",
+                .params = .{ .application = "enrollment", .capability = capability[0..], .stage = stage_name },
+            }, .{});
+            defer allocator.free(payload);
+            const reply = try current.dispatch(allocator, payload, .adapter);
+            defer allocator.free(reply);
+            const parsed = try std.json.parseFromSlice(std.json.Value, allocator, reply, .{});
+            defer parsed.deinit();
+            if (control.get(parsed.value, "error") != null) return error.UnexpectedFixtureFailure;
+        }
+
+        fn mutate(current: *Engine, method: []const u8, operation_id: []const u8) !void {
+            const payload = try std.fmt.allocPrint(allocator, "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"{s}\",\"params\":{{\"operation_id\":\"{s}\",\"expected_revision\":{d},\"account_id\":\"opaque-account-a\"}}}}", .{ method, operation_id, current.revision });
+            defer allocator.free(payload);
+            const reply = try current.dispatch(allocator, payload, .control);
+            defer allocator.free(reply);
+            const parsed = try std.json.parseFromSlice(std.json.Value, allocator, reply, .{});
+            defer parsed.deinit();
+            if (control.get(parsed.value, "error") != null) return error.UnexpectedMutationFailure;
+        }
+    };
+    var directory = std.testing.tmpDir(.{});
+    defer directory.cleanup();
+    try std.testing.expectEqual(@as(c_int, 0), std.c.fchmodat(directory.dir.handle, ".", 0o700, 0));
+    const path = try directory.dir.realPathFileAlloc(std.testing.io, ".", allocator);
+    defer allocator.free(path);
+    var engine = try Engine.openWithKey(std.testing.io, allocator, path, @splat(9));
+    defer engine.deinit();
+    try Fixture.stage(engine, "seed-missing");
+    try Fixture.assertEvidence(engine, 0, "unknown", "unknown");
+    try Fixture.assertEvidence(engine, 1, "unknown", "unknown");
+    const missing_revision = engine.revision;
+    try Fixture.stage(engine, "ready");
+    try std.testing.expect(engine.revision > missing_revision);
+    try Fixture.assertRevision(engine, engine.revision);
+    try Fixture.assertEvidence(engine, 0, "verified", "unknown");
+    try Fixture.assertEvidence(engine, 1, "verified", "unknown");
+
+    const before_detach = engine.revision;
+    try Fixture.stage(engine, "detach");
+    try std.testing.expect(engine.revision > before_detach);
+    try Fixture.assertEvidence(engine, 0, "verified", "unknown");
+    try Fixture.assertEvidence(engine, 1, "failed", "failed");
+    const before_reconnect = engine.revision;
+    try Fixture.stage(engine, "reconnect");
+    try std.testing.expect(engine.revision > before_reconnect);
+    try Fixture.assertEvidence(engine, 0, "verified", "unknown");
+    try Fixture.assertEvidence(engine, 1, "verified", "unknown");
+
+    const before_pause = engine.revision;
+    try Fixture.mutate(engine, "account.pause", "snapshot-pause");
+    try std.testing.expectEqual(before_pause + 1, engine.revision);
+    try Fixture.assertEvidence(engine, 0, "verified", "failed");
+    try Fixture.mutate(engine, "account.resume", "snapshot-resume");
+    try std.testing.expectEqual(before_pause + 2, engine.revision);
+    try Fixture.assertEvidence(engine, 0, "verified", "unknown");
+
+    try Fixture.stage(engine, "mismatch");
+    try Fixture.assertEvidence(engine, 0, "failed", "failed");
+    try Fixture.stage(engine, "match");
+    try Fixture.assertEvidence(engine, 0, "verified", "unknown");
+    const before_refresh = engine.revision;
+    try Fixture.stage(engine, "refresh");
+    try std.testing.expectEqual(before_refresh, engine.revision);
+    try Fixture.assertEvidence(engine, 0, "unknown", "unknown");
+    try Fixture.stage(engine, "quarantine");
+    try std.testing.expectEqual(before_refresh, engine.revision);
+    try Fixture.assertEvidence(engine, 0, "failed", "failed");
+
+    engine.deinit();
+    engine = try Engine.openWithKey(std.testing.io, allocator, path, @splat(9));
+    try std.testing.expect(engine.revision >= before_refresh);
+    try Fixture.assertRevision(engine, engine.revision);
+    try Fixture.assertEvidence(engine, 0, "failed", "failed");
+    try Fixture.assertEvidence(engine, 1, "verified", "unknown");
+}
+
 test "public account identity exposes only provider and actual verification truth" {
     const allocator = std.testing.allocator;
     for ([_]bool{ true, false }) |verified| {
@@ -12151,7 +12569,9 @@ test "public account identity exposes only provider and actual verification trut
             },
             .source_ids = &.{"public-source-model"},
         };
-        const raw = try std.json.Stringify.valueAlloc(allocator, publicAccountView(account), .{});
+        const view = domain.redactedAccountView(account, .{});
+        try std.testing.expect(!view.ready());
+        const raw = try std.json.Stringify.valueAlloc(allocator, view, .{});
         defer allocator.free(raw);
         const parsed = try std.json.parseFromSlice(std.json.Value, allocator, raw, .{});
         defer parsed.deinit();
@@ -12159,11 +12579,29 @@ test "public account identity exposes only provider and actual verification trut
         try std.testing.expectEqual(@as(usize, 2), identity.object.count());
         try std.testing.expectEqualStrings("codex", try control.string(identity, "provider"));
         try std.testing.expectEqual(verified, control.get(identity, "verified").?.bool);
+        const evidence = control.get(parsed.value, "evidence").?.object;
+        try std.testing.expectEqual(@as(usize, 3), evidence.count());
+        for ([_][]const u8{ "grant", "entitlement", "readiness" }) |field| try std.testing.expectEqualStrings("unknown", evidence.get(field).?.string);
         for ([_][]const u8{ "issuer", "subject", "tenant" }) |field| try std.testing.expect(control.get(identity, field) == null);
         try std.testing.expect(std.mem.indexOf(u8, raw, "private-issuer-model") == null);
         try std.testing.expect(std.mem.indexOf(u8, raw, "private-subject-model") == null);
         try std.testing.expect(std.mem.indexOf(u8, raw, "private-tenant-model") == null);
     }
+    var view = domain.redactedAccountView(.{
+        .id = "opaque-ready-account",
+        .identity = .{ .provider = "github", .issuer = "private-issuer", .subject = "private-subject", .verified = true },
+    }, .{ .grant = .verified, .entitlement = .verified, .readiness = .verified });
+    try std.testing.expect(view.ready());
+    for ([_]domain.AccountLifecycle{ .paused, .draining }) |lifecycle| {
+        view.lifecycle = lifecycle;
+        try std.testing.expect(!view.ready());
+    }
+    view.lifecycle = .active;
+    view.identity.verified = false;
+    try std.testing.expect(!view.ready());
+    view.identity.verified = true;
+    view.evidence.entitlement = .unknown;
+    try std.testing.expect(!view.ready());
 }
 
 test "setup usable authority follows its own source authorization and actual routing" {
