@@ -3305,9 +3305,15 @@ def verify_source_provenance(host, source_commit, source_dirty):
     actual = source_git(host, workspace, ['rev-parse', 'HEAD']).decode('ascii').strip()
     if actual != source_commit:
         raise ValueError('source-head-mismatch')
-    status = source_git(host, workspace, ['status', '--porcelain=v1', '--untracked-files=normal'])
-    if bool(status.strip()) != (source_dirty == 'true'):
-        raise ValueError('source-dirty-mismatch')
+    if source_dirty == 'false':
+        unused, selected = graph_digest(workspace)
+        for relative in selected:
+            expected = source_git(host, workspace, ['cat-file', 'blob', source_commit + ':' + relative])
+            descriptor = os.open(workspace / relative, os.O_RDONLY | os.O_NOFOLLOW)
+            with os.fdopen(descriptor, 'rb') as source:
+                actual = source.read()
+            if actual != expected:
+                raise ValueError('source-dirty-mismatch')
 
 
 def _main(argv, admission_resources, retirement_resources):

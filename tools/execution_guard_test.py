@@ -165,6 +165,28 @@ class SourceCheckoutModels(unittest.TestCase):
                         guard.verify_source_provenance(host, head, 'false')
             finally:
                 os.chdir(original)
+    def test_index_flag_hidden_tracked_modifications_are_not_clean(self):
+        import execution_guard as guard
+        for flag in ('--assume-unchanged', '--skip-worktree'):
+            with self.subTest(flag=flag), tempfile.TemporaryDirectory() as temporary:
+                workspace, runfiles, head, host = self.repository(Path(temporary))
+                (workspace / 'BUILD.bazel').write_text('hidden modified graph')
+                environment = {**os.environ, 'GIT_CONFIG_NOSYSTEM': '1',
+                    'GIT_CONFIG_GLOBAL': '/dev/null', 'GIT_CONFIG_SYSTEM': '/dev/null'}
+                git = host['packages']['git']['out'] + '/bin/git'
+                subprocess.run([git, 'update-index', flag, 'BUILD.bazel'], cwd=workspace,
+                    env=environment, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True)
+                status = subprocess.run([git, 'status', '--porcelain=v1'], cwd=workspace,
+                    env=environment, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True)
+                self.assertEqual(status.stdout, b'')
+                original = Path.cwd()
+                try:
+                    with patch.object(guard, '__file__', str(runfiles / 'tools/execution_guard.py')), \
+                            patch.dict(os.environ, {'BUILD_WORKSPACE_DIRECTORY': str(workspace)}):
+                        with self.assertRaisesRegex(ValueError, 'source-dirty-mismatch'):
+                            guard.verify_source_provenance(host, head, 'false')
+                finally:
+                    os.chdir(original)
 
 
 class HomeManagerOwnedRequestModels(unittest.TestCase):
