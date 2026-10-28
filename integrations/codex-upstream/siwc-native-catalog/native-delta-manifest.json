@@ -73,12 +73,12 @@
     },
     {
       "after": {
-        "bytes": 133447,
-        "sha256": "d2ecbf438cb6d2ceda2894a788e11d5920340683bbfed72508178397d1a66d39"
+        "bytes": 134669,
+        "sha256": "2ce3c35cd363e975b295b6719bda322c6f4ffe5ecd2ce884b4a9d261617fbd31"
       },
       "before": {
-        "bytes": 132868,
-        "sha256": "3a46b2fdc7ccc318b4a801def6fdac2e9183da2cc028193e9039c979b83d9d65"
+        "bytes": 134090,
+        "sha256": "2c0fd82f111ba658e296c5bb1f75d4c71d96e3568af043eaadb16935ba031451"
       },
       "logical_mode": "100644",
       "path": "codex-rs/core/src/client.rs"

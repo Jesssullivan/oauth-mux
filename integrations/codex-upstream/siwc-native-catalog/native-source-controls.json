@@ -13,7 +13,7 @@
     "manifest": {
       "bytes": 5186,
       "path": "integrations/codex-upstream/siwc-native-catalog/native-delta-manifest.json",
-      "sha256": "588a5f95596aeb90ce89c4796868e19e36b68d9900cedb0af2e293e7ab6e7311"
+      "sha256": "c383fc091efc699ca6268929f763f4c1cb56f86cc37633a2c847ac49a7f3d8d6"
     },
     "patch": {
       "bytes": 64403,
@@ -77,12 +77,12 @@
       },
       "codex-rs/core/src/client.rs": {
         "after": {
-          "bytes": 133447,
-          "sha256": "d2ecbf438cb6d2ceda2894a788e11d5920340683bbfed72508178397d1a66d39"
+          "bytes": 134669,
+          "sha256": "2ce3c35cd363e975b295b6719bda322c6f4ffe5ecd2ce884b4a9d261617fbd31"
         },
         "before": {
-          "bytes": 132868,
-          "sha256": "3a46b2fdc7ccc318b4a801def6fdac2e9183da2cc028193e9039c979b83d9d65"
+          "bytes": 134090,
+          "sha256": "2c0fd82f111ba658e296c5bb1f75d4c71d96e3568af043eaadb16935ba031451"
         }
       },
       "codex-rs/core/src/lib.rs": {
@@ -193,5 +193,5 @@
     "path": "integrations/codex-upstream/siwc-native-catalog/expected-tests.json",
     "sha256": "0fbfea44e7f8a12dd034d69945218e95f13617dd866c2c1a8a8ddc5ce2016189"
   },
-  "v4_controls_sha256": "3b2ab6fd1fafd4deb938c8546b1dd6a996a3d7d542f9391fd63cb4b6b5e7e15b"
+  "v4_controls_sha256": "c4678e5211c70b11a50d239b6932cd360c3809888d1a953ce1569f50ee9672f1"
 }

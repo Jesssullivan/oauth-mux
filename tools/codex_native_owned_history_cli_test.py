@@ -59,6 +59,17 @@ class CustodyModels(unittest.TestCase):
                 owner.add(path,128); parent.rename(root/"original"); parent.mkdir(); self.fixture(parent)
                 with self.assertRaises(ValueError): owner.fence()
 
+    def test_sibling_namespace_changes_do_not_forge_or_invalidate_ancestry(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root=Path(temporary).resolve(); parent=root/"parent"; parent.mkdir(); path=self.fixture(parent)
+            owner=self.owner()
+            try:
+                owner.add(path,128)
+                (root/"sibling").mkdir(); self.fixture(root/"sibling","member",b"unrelated")
+                owner.full(); owner.close(); owner.named_fence()
+            finally:
+                owner.close()
+
     def test_actual_zero_length_stream_and_partial_pread_keep_eof_and_bytes(self):
         with tempfile.TemporaryDirectory() as temporary:
             root=Path(temporary).resolve(); path=self.fixture(root,raw=b"abcdef"); empty=self.fixture(root,"empty",b"")
@@ -476,11 +487,11 @@ class AdmissionModels(unittest.TestCase):
                     b'<testsuite skipped="1"/>',b'<testsuite><error/></testsuite>'):
             with self.assertRaises(ValueError): reader.xml_success(raw)
 
-    def test_exact_declared_expected_controls_join_all60_without_filter(self):
+    def test_exact_declared_expected_controls_join_all61_without_filter(self):
         root=Path(__file__).parent.parent/"integrations/codex-upstream"
         raws={name:(root/name).read_bytes() for name in proof.CONTROL_PINS}
         expected=proof.required_tests(raws)
-        self.assertEqual(tuple(map(len,expected.values())),(50,4,6,0))
+        self.assertEqual(tuple(map(len,expected.values())),(51,4,6,0))
         changed=dict(raws); name=next(iter(changed)); changed[name]+=b" "
         with self.assertRaises(ValueError): proof.required_tests(changed)
         mutations = (("native-owned-history/expected-tests.json","state","EXECUTED"),
@@ -503,7 +514,7 @@ class AdmissionModels(unittest.TestCase):
         root=Path(__file__).parent.parent/"integrations/codex-upstream"
         expected=proof.required_tests({name:(root/name).read_bytes() for name in proof.CONTROL_PINS})
         value={"kind":"omux-native-siwc-catalog-models-v1","status":"executed-normal-native-unit-targets-catalog-test-only",
-            "targets":list(proof.TARGETS),"new_catalog_methods_passed":20,"original_v4_methods_passed":15,
+            "targets":list(proof.TARGETS),"new_catalog_methods_passed":20,"original_v4_methods_passed":16,
             "owned_history_methods_passed":25,"normal_unit_target_regressions_passed":True,
             "default_cli_binary_qualified":False,"native_image_qualified":False,
             "installed_or_ordinary_native_qualified":False,"provider_qualified":False,

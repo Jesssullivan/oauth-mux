@@ -84,8 +84,8 @@ def expected_tests():
     original = family.decode(family.pinned_artifact(catalog.previous.controls()[1]['tests']))
     by_target = {TARGETS[0]:tuple(value['core_unit_tests']) + tuple(original['expected']),
         TARGETS[1]:tuple(value['tui_unit_tests']), TARGETS[2]:tuple(value['app_server_unit_tests']), TARGETS[3]:()}
-    source.require(len(by_target[TARGETS[0]]) == 30 and sum(map(len,by_target.values())) == 35
-        and len(set(name for names in by_target.values() for name in names)) == 35)
+    source.require(len(by_target[TARGETS[0]]) == 31 and sum(map(len,by_target.values())) == 36
+        and len(set(name for names in by_target.values() for name in names)) == 36)
     return by_target
 
 
@@ -95,8 +95,8 @@ def history_expected_tests():
     result = dict(original)
     result[TARGETS[0]] += tuple(added['core_unit_tests'])
     result[TARGETS[2]] += tuple(added['app_server_unit_tests'])
-    source.require(tuple(map(len,result.values())) == (50,4,6,0)
-        and len({name for names in result.values() for name in names}) == 60)
+    source.require(tuple(map(len,result.values())) == (51,4,6,0)
+        and len({name for names in result.values() for name in names}) == 61)
     return result
 
 
@@ -449,7 +449,7 @@ def native_child(extra,published,sdk,report,retained,inputs,entry,until,cutoff):
             **({'transported_sdk':report['transported_sdk']} if report['kind'] in (content_catalog.KIND, history.KIND)
                 else {'original_sdk':report['original_sdk']}),
             'sdk_input_qualification':report['sdk_input_qualification'],'plan':plan,
-            'new_catalog_methods_passed':20,'original_v4_methods_passed':15,
+            'new_catalog_methods_passed':20,'original_v4_methods_passed':16,
             **({'owned_history_methods_passed':25} if report['kind'] == history.KIND else {}),
             'normal_unit_target_regressions_passed':True,'default_cli_binary_qualified':False,
             'native_image_qualified':False,'installed_or_ordinary_native_qualified':False,'provider_qualified':False,

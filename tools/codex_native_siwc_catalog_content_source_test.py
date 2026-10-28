@@ -47,7 +47,7 @@ class ContentSourceTests(regression.CatalogSourceTests):
         self.assertEqual(len(report['patch_sha256']), 12)
         contract = report['native_test_contract']
         self.assertEqual(len(contract['core_unit_tests']) + len(contract['tui_unit_tests']) + len(contract['app_server_unit_tests']), 20)
-        self.assertEqual(len(report['native_v4_test_contract']['expected']), 15)
+        self.assertEqual(len(report['native_v4_test_contract']['expected']), 16)
         self.assertTrue(all(report[name] is False for name in content.previous.FALSE_FLAGS))
 
     def test_content_report_refuses_wrong_input_count_bytes_inventory_or_history(self):

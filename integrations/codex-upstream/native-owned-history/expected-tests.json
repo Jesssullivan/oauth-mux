@@ -40,15 +40,15 @@
   "not_compiled_or_executed": true,
   "preserve_existing_catalog_methods": {
     "app_server": 1,
-    "core": 30,
-    "total": 35,
+    "core": 31,
+    "total": 36,
     "tui": 4
   },
   "required_combined_named_methods": {
     "app_server": 6,
-    "core": 50,
+    "core": 51,
     "models_manager": 0,
-    "total": 60,
+    "total": 61,
     "tui": 4
   },
   "schema_version": 1,

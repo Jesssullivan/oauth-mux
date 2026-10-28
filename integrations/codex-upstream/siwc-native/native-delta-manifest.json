@@ -2,7 +2,7 @@
   "kind": "native-siwc-five-path-delta-v4",
   "patch": {
     "bytes": 55075,
-    "sha256": "77442e9a0eb931dfd0fe8ae9f6ea844cbfa5aaf39fed3270e628e0231b27e730"
+    "sha256": "f15898c8b44c40154dd2379812bf3cbe6b66efb149a3b21493b4a55f6079ac9e"
   },
   "paths": [
     {
@@ -37,12 +37,12 @@
     },
     {
       "after": {
-        "bytes": 132868,
-        "sha256": "3a46b2fdc7ccc318b4a801def6fdac2e9183da2cc028193e9039c979b83d9d65"
+        "bytes": 134090,
+        "sha256": "2c0fd82f111ba658e296c5bb1f75d4c71d96e3568af043eaadb16935ba031451"
       },
       "before": {
-        "bytes": 130472,
-        "sha256": "7a7b72c10a8330f5025bd27ef1501e480309117dbe9c87a1436f6a09e909a217"
+        "bytes": 131694,
+        "sha256": "6335af1ac5da3552853788144790da8af25d35dc2be3e08ac906392fd2b96874"
       },
       "logical_mode": "100644",
       "path": "codex-rs/core/src/client.rs"

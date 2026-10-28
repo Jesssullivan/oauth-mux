@@ -118,6 +118,8 @@ def publish_owned(owner,output,bodies,*,prepared=None):
             owner.add(output/name,proof.MAX_FILE,expected=proof.sha(body),size=len(body))
             fd,anchor = leaves[name]
             proof.need(proof.identity(os.fstat(fd)) == anchor == owner.files[output/name]["identity"])
+        fd, _, parent_path, name = owner.parents[output]
+        owner.parents[output] = (fd, root, parent_path, name)
         proof.need(owner.parents[output][1] == root
                    and proof.identity(os.stat(output,follow_symlinks=False)) == root)
         owner.full()

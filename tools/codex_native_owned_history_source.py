@@ -5,7 +5,7 @@ source, catalog, previous, parent, tenth, binding = (content.source, content.cat
 BASE = 'integrations/codex-upstream/native-owned-history/'
 CONTROLS = BASE + 'native-source-controls.json'
 COMPOSITION = BASE + 'source-composition.json'
-CONTROL_SHA = '9ae90d61ffab78afe467fcc1e9def2c0ada704ab1b458322e4257a1d0b2f9fbd'
+CONTROL_SHA = 'a93d7a7d91baa72c25651dda26684ee0d6746e7b940910db9966e0d480199c86'
 PATCH_SHA = '030630425f378832d182333d46d95f8ba183f2de3a04ea34195fb2e9b4c98eb1'
 MANIFEST_SHA = 'd1b7bfc9bc81ccbc8672165e301f3000bc42b56a848758ab348f4e97d810b588'
 KIND = 'omux-native-siwc-catalog-owned-history-source-v3'
@@ -53,8 +53,8 @@ def test_contract(control):
         and value['unfiltered_default_targets'] is True and value['native_targets'] == [
             '//codex-rs/core:core-unit-tests','//codex-rs/tui:tui-unit-tests',
             '//codex-rs/app-server:app-server-unit-tests','//codex-rs/models-manager:models-manager-unit-tests']
-        and value['preserve_existing_catalog_methods'] == {'core':30,'tui':4,'app_server':1,'total':35}
-        and value['required_combined_named_methods'] == {'core':50,'tui':4,'app_server':6,'models_manager':0,'total':60}
+        and value['preserve_existing_catalog_methods'] == {'core':31,'tui':4,'app_server':1,'total':36}
+        and value['required_combined_named_methods'] == {'core':51,'tui':4,'app_server':6,'models_manager':0,'total':61}
         and value['ignored_child_fixture'] == 'native_peer::tests::peer_lease_process_child')
     return value
 

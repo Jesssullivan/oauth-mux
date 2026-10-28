@@ -618,7 +618,7 @@
              options.turn_state = None;
              options.extra_headers.remove("x-codex-turn-state");
              options.extra_headers.remove(X_CODEX_ROUTING_HINT_HEADER);
-@@ -1845,14 +1855,26 @@
+@@ -1844,14 +1854,26 @@
                      });
                  }
                  Err(error) => {

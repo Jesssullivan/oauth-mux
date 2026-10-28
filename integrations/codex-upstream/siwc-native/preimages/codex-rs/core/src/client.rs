@@ -1809,9 +1809,8 @@ impl ModelClientSession {
             match client.stream_request(request, options).await {
                 Ok(stream) => {
                     // Header acceptance is conservative: no subsequent SSE/tool/EOF error permits replay.
-                    if binding.report(lease, "accepted", None).await.is_err() {
-                        warn!("broker acceptance report could not be recorded");
-                    }
+                    let accepted = binding.report(lease, "accepted", None);
+                    let stream = acceptance_report_before_delivery(stream, accepted).await?;
                     binding.schedule_metadata(self.client.state.thread_id, lease);
                     let (mut stream, _) = map_response_stream(
                         stream,
@@ -3179,6 +3178,46 @@ impl WebsocketTelemetry for ApiTelemetry {
     ) {
         self.session_telemetry
             .record_websocket_event(result, duration);
+    }
+}
+
+async fn acceptance_report_before_delivery<S, F>(stream: S, report: F) -> std::io::Result<S>
+where
+    F: std::future::Future<Output = std::io::Result<()>>,
+{
+    report.await?;
+    Ok(stream)
+}
+
+#[cfg(test)]
+mod acceptance_fence_tests {
+    use super::*;
+    use std::cell::Cell;
+
+    struct NativeOutput<'a>(&'a Cell<bool>);
+    impl Drop for NativeOutput<'_> {
+        fn drop(&mut self) {
+            self.0.set(true);
+        }
+    }
+
+    #[tokio::test]
+    async fn acceptance_report_failure_drops_stream_before_delivery() {
+        let dropped = Cell::new(false);
+        let result = acceptance_report_before_delivery(
+            NativeOutput(&dropped),
+            async { Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe)) },
+        ).await;
+        let error = match result {
+            Err(error) => error,
+            Ok(_) => panic!("uncertain acceptance authority delivered native output"),
+        };
+        assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe);
+        assert!(dropped.get());
+        let stream = acceptance_report_before_delivery(42, async { Ok(()) })
+            .await
+            .expect("recorded acceptance preserves the original stream");
+        assert_eq!(stream, 42);
     }
 }
 

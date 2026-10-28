@@ -21,7 +21,7 @@ def _retained(ctx, config):
     # the action independently authenticates every selected raw SHA and witness.
     history = config['kind'] == 'omux-native-siwc-catalog-owned-history-retained-selection-v3'
     if history:
-        _need(config['schema_version'] == 1 and config['status'] == 'qualified-retained-catalog-owned-history-source-hub-uncompiled' and config['catalog_controls_sha256'] == '9ae90d61ffab78afe467fcc1e9def2c0ada704ab1b458322e4257a1d0b2f9fbd')
+        _need(config['schema_version'] == 1 and config['status'] == 'qualified-retained-catalog-owned-history-source-hub-uncompiled' and config['catalog_controls_sha256'] == 'a93d7a7d91baa72c25651dda26684ee0d6746e7b940910db9966e0d480199c86')
     else:
         _need(config["schema_version"] == 1 and config["status"] == "qualified-retained-catalog-content-source-hub-uncompiled" and _sha(config["catalog_controls_sha256"]))
     selected = config["source"]
@@ -111,7 +111,7 @@ def _retained(ctx, config):
     ctx.file("BUILD.bazel", "\n".join(["package(default_visibility = [\"//visibility:public\"])", "exports_files({})".format(repr(aliases)), "filegroup(name = \"inputs\", srcs = {})".format(repr(aliases)), ""]), executable = False)
 
 def _tree(ctx, config):
-    _need(config['schema_version'] == 1 and config['kind'] == 'omux-native-siwc-catalog-tree-owned-history-selection-v1' and config['status'] == 'qualified-retained-tree-owned-history-source-hub-uncompiled' and config['catalog_controls_sha256'] == '9ae90d61ffab78afe467fcc1e9def2c0ada704ab1b458322e4257a1d0b2f9fbd')
+    _need(config['schema_version'] == 1 and config['kind'] == 'omux-native-siwc-catalog-tree-owned-history-selection-v1' and config['status'] == 'qualified-retained-tree-owned-history-source-hub-uncompiled' and config['catalog_controls_sha256'] == 'a93d7a7d91baa72c25651dda26684ee0d6746e7b940910db9966e0d480199c86')
     selected = config['source']
     _need(type(selected) == 'dict' and sorted(selected.keys()) == ['inventory_sha256', 'producer', 'receipt_bytes', 'receipt_sha256', 'root', 'source_terminal_confirmation'] and _sha(selected['receipt_sha256']) and _sha(selected['inventory_sha256']) and type(selected['receipt_bytes']) == 'int' and 0 < selected['receipt_bytes'] and selected['receipt_bytes'] <= 8 * 1024 * 1024)
     producer = selected['producer']

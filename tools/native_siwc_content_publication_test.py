@@ -385,8 +385,8 @@ class PublicationTests(unittest.TestCase):
         with self.assertRaises(ValueError):publication._members(changed,b'public receipt')
         changed.update(kind='omux-native-siwc-catalog-owned-history-source-v3',
             status='verified-siwc-catalog-owned-history-source-uncompiled',
-            native_controls_sha256='9ae90d61ffab78afe467fcc1e9def2c0ada704ab1b458322e4257a1d0b2f9fbd',native_owned_history_controls_sha256='9ae90d61ffab78afe467fcc1e9def2c0ada704ab1b458322e4257a1d0b2f9fbd',
-            native_catalog_controls_sha256='1e1ca67e3a7e5e061da1a5d5e6636767295ed579c5c83846b5a165075f39ddab',
+            native_controls_sha256='a93d7a7d91baa72c25651dda26684ee0d6746e7b940910db9966e0d480199c86',native_owned_history_controls_sha256='a93d7a7d91baa72c25651dda26684ee0d6746e7b940910db9966e0d480199c86',
+            native_catalog_controls_sha256='db0780edc927496e80f74e1da7ceeea8f1e54b351fe6c333f8e91754eef981e3',
             native_owned_history_manifest_sha256='d1b7bfc9bc81ccbc8672165e301f3000bc42b56a848758ab348f4e97d810b588',patch_sha256=['a'*64]*12+['030630425f378832d182333d46d95f8ba183f2de3a04ea34195fb2e9b4c98eb1'],patches=[{}]*13)
         self.assertEqual(len(publication._members(changed,b'public receipt')),8561)
         for key,value in (('native_controls_sha256','a'*64),('native_owned_history_manifest_sha256','a'*64),

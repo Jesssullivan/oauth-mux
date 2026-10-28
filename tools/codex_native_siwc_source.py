@@ -18,7 +18,7 @@ CONFIG, CONFIG_SHA = parent.CONFIG, parent.CONFIG_SHA
 CONFIGURATION = parent.configuration
 BASE = 'integrations/codex-upstream/siwc-native/'
 CONTROLS = BASE + 'native-source-controls.json'
-CONTROL_SHA = '3b2ab6fd1fafd4deb938c8546b1dd6a996a3d7d542f9391fd63cb4b6b5e7e15b'
+CONTROL_SHA = 'c4678e5211c70b11a50d239b6932cd360c3809888d1a953ce1569f50ee9672f1'
 KIND = 'omux-native-siwc-source-v1'
 OUTPUT = 'native-siwc-source'
 TARGET = '//tools:codex_native_siwc_source_producer'
@@ -64,8 +64,8 @@ def model_patch(control):
         and expected['binary_target'] == '//codex-rs/core:core-unit-tests-bin'
         and expected['default_build_target'] == '//codex-rs/core:core'
         and expected['default_regression_target'] == expected['target']
-        and len(expected['expected']) == 15 and len(set(expected['expected'])) == 15
-        and all(re.fullmatch(r'(broker_request_profile::tests|auth_broker::tests::unix_transport)::[A-Za-z0-9_]+', name) is not None for name in expected['expected']))
+        and len(expected['expected']) == 16 and len(set(expected['expected'])) == 16
+        and all(re.fullmatch(r'(broker_request_profile::tests|auth_broker::tests::unix_transport|client::acceptance_fence_tests)::[A-Za-z0-9_]+', name) is not None for name in expected['expected']))
     return raw
 
 

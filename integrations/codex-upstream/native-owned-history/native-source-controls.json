@@ -9,7 +9,7 @@
     "provider_qualified": false,
     "source_qualified": false
   },
-  "catalog_controls_sha256": "1e1ca67e3a7e5e061da1a5d5e6636767295ed579c5c83846b5a165075f39ddab",
+  "catalog_controls_sha256": "db0780edc927496e80f74e1da7ceeea8f1e54b351fe6c333f8e91754eef981e3",
   "delta": {
     "manifest": {
       "bytes": 3937,
@@ -158,6 +158,6 @@
   "tests": {
     "bytes": 3589,
     "path": "integrations/codex-upstream/native-owned-history/expected-tests.json",
-    "sha256": "ce4c73ba0869471b71fdff14bb118eab130aa39c4ffe5003aa69495e9c26a52c"
+    "sha256": "7a75575b06c3b742809adb089164cee23cab2b0f51ef3f33b1998a00e8bab302"
   }
 }

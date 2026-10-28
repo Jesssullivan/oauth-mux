@@ -95,10 +95,10 @@ class TreeModelInputsTests(unittest.TestCase):
                     current.finish()
                 with self.assertRaises(ValueError):tree.admit_sdk(current,report)
 
-    def test_complete_sixty_name_contract_preserves_old_thirty_five_and_refuses_missing_new(self):
+    def test_complete_sixty_one_name_contract_preserves_old_thirty_six_and_refuses_missing_new(self):
         old=model.expected_tests();current=model.history_expected_tests()
-        self.assertEqual(tuple(map(len,current.values())),(50,4,6,0))
-        self.assertEqual(len({name for names in current.values() for name in names}),60)
+        self.assertEqual(tuple(map(len,current.values())),(51,4,6,0))
+        self.assertEqual(len({name for names in current.values() for name in names}),61)
         for target,names in current.items():
             self.assertEqual(names[:len(old[target])],old[target])
             raw=('running '+str(len(names))+' tests\n'+''.join('test '+name+' ... ok\n' for name in names)+

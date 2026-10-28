@@ -1,6 +1,6 @@
 {
   "binary_target": "//codex-rs/core:core-unit-tests-bin",
-  "coverage": "all15 exact names must pass with zero ignored; full unfiltered core-unit-tests includes unchanged legacy regression; do not infer 15-only libtest summary",
+  "coverage": "all16 exact names must pass with zero ignored; full unfiltered core-unit-tests includes unchanged legacy regression; do not infer 16-only libtest summary",
   "default_build_target": "//codex-rs/core:core",
   "default_regression_target": "//codex-rs/core:core-unit-tests",
   "expected": [
@@ -18,7 +18,8 @@
     "broker_request_profile::tests::actual_typed_function_and_custom_text_and_image_outputs_preserve_their_original_bodies",
     "broker_request_profile::tests::current_native_provider_and_siwc_audiences_remain_distinct",
     "broker_request_profile::tests::exact_siwc_provider_refuses_ambient_credentials_native_auth_websockets_and_endpoint_drift",
-    "broker_request_profile::tests::unsupported_native_history_and_hosted_tools_are_refused_without_history_rewrite"
+    "broker_request_profile::tests::unsupported_native_history_and_hosted_tools_are_refused_without_history_rewrite",
+    "client::acceptance_fence_tests::acceptance_report_failure_drops_stream_before_delivery"
   ],
   "kind": "native-siwc-exact-model-names-v1",
   "schema_version": 1,

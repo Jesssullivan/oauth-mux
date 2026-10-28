@@ -24,11 +24,11 @@ class CatalogDriverTests(unittest.TestCase):
         rows += ['test result: ok. '+str(len(names))+' passed; 0 failed; '+str(len(ignored))+' ignored; 0 measured; 0 filtered out; finished in 0.01s']
         return ('\n'.join(rows)+'\n').encode()
 
-    def test_exact_twenty_and_preserved_fifteen_are_bound_to_their_normal_target(self):
+    def test_exact_twenty_and_preserved_sixteen_are_bound_to_their_normal_target(self):
         expected = model.expected_tests()
         self.assertEqual(tuple(expected),model.TARGETS)
-        self.assertEqual(tuple(map(len,expected.values())),(30,4,1,0))
-        self.assertEqual(len({name for names in expected.values() for name in names}),35)
+        self.assertEqual(tuple(map(len,expected.values())),(31,4,1,0))
+        self.assertEqual(len({name for names in expected.values() for name in names}),36)
         for target,names in expected.items():
             report = model.accept_log(self.log(names+('ordinary::regression',)),names)
             self.assertEqual(report['required_passed'],list(names))
@@ -40,12 +40,12 @@ class CatalogDriverTests(unittest.TestCase):
         wrong = [self.log(names[:-1]), self.log(names+(names[0],)),
             good.replace(('test '+names[0]+' ... ok').encode(),('test '+names[0]+' ... FAILED').encode()),
             self.log(names[1:],(names[0],)),good.replace(b'0 filtered out',b'1 filtered out'),
-            good.replace(b'running 30 tests',b'running 29 tests')]
+            good.replace(b'running 31 tests',b'running 30 tests')]
         for raw in wrong:
             with self.assertRaises(ValueError): model.accept_log(raw,names)
         unrelated = model.accept_log(self.log(names,('ordinary::explicitly_ignored',)),names)
         self.assertEqual(unrelated['ignored'],1)
-        self.assertEqual(unrelated['passed'],30)
+        self.assertEqual(unrelated['passed'],31)
 
     def test_pending_or_mismatched_catalog_selector_never_constructs_ready_source(self):
         raw = json.dumps({'schema_version':1,'kind':'omux-native-siwc-catalog-model-selection-v1',
@@ -353,9 +353,9 @@ class CatalogDriverTests(unittest.TestCase):
 
 
 
-    def test_history_contract_keeps_all_original_thirty_five_and_requires_new_twenty_five(self):
+    def test_history_contract_keeps_all_original_thirty_six_and_requires_new_twenty_five(self):
         original=model.expected_tests();expected=model.history_expected_tests()
-        self.assertEqual(tuple(map(len,expected.values())),(50,4,6,0))
+        self.assertEqual(tuple(map(len,expected.values())),(51,4,6,0))
         for target,names in original.items():self.assertEqual(expected[target][:len(names)],names)
         for target,names in expected.items():
             self.assertEqual(model.accept_log(self.log(names),names)['required_passed'],list(names))

@@ -70,7 +70,7 @@ class HistorySourceTests(unittest.TestCase):
         self.assertTrue(all(report[key] is False for key in history.previous.FALSE_FLAGS))
         self.assertEqual(report['native_test_contract']['new_methods'],20)
         self.assertEqual(report['native_owned_history_test_contract']['new_normal_methods'],25)
-        self.assertEqual(len(report['native_v4_test_contract']['expected']),15)
+        self.assertEqual(len(report['native_v4_test_contract']['expected']),16)
 
     def test_report_old_kind_wrong_ledger_control_and_actual_afterimage_refuse(self):
         good = self.report()

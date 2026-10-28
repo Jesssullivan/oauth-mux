@@ -81,7 +81,7 @@ class CatalogSourceTests(unittest.TestCase):
         expected = report['native_test_contract']
         names = expected['core_unit_tests'] + expected['tui_unit_tests'] + expected['app_server_unit_tests']
         self.assertEqual(len(names), len(set(names))); self.assertEqual(len(names), 20)
-        self.assertEqual(len(report['native_v4_test_contract']['expected']), 15)
+        self.assertEqual(len(report['native_v4_test_contract']['expected']), 16)
         self.assertEqual(report['inventory_sha256'], source.sha(source.canonical(report['source_inventory'])))
         self.assertTrue(all(report[name] is False for name in model.previous.FALSE_FLAGS))
         self.assertIsNone(report['generated_hub'])

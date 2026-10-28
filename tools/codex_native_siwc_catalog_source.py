@@ -5,7 +5,7 @@ import codex_native_siwc_source as previous
 source, parent, tenth, binding = previous.source, previous.parent, previous.tenth, previous.binding
 BASE = 'integrations/codex-upstream/siwc-native-catalog/'
 CONTROLS = BASE + 'native-source-controls.json'
-CONTROL_SHA = '1e1ca67e3a7e5e061da1a5d5e6636767295ed579c5c83846b5a165075f39ddab'
+CONTROL_SHA = 'db0780edc927496e80f74e1da7ceeea8f1e54b351fe6c333f8e91754eef981e3'
 KIND = 'omux-native-siwc-catalog-source-v1'
 PATHS = frozenset(('codex-rs/app-server/src/config_manager.rs', 'codex-rs/app-server/src/config_manager_provider_tests.rs', 'codex-rs/app-server/src/model_catalog.rs', 'codex-rs/core/src/auth_broker.rs', 'codex-rs/core/src/broker_model_catalog.rs', 'codex-rs/core/src/broker_model_catalog_tests.rs', 'codex-rs/core/src/client.rs', 'codex-rs/core/src/lib.rs', 'codex-rs/core/src/session/mod.rs', 'codex-rs/core/src/thread_manager.rs', 'codex-rs/models-manager/src/manager.rs', 'codex-rs/tui/src/app_server_session.rs', 'codex-rs/tui/src/app_server_session/rollout_history.rs', 'codex-rs/tui/src/lib.rs'))
 NEW = frozenset(('codex-rs/core/src/broker_model_catalog.rs', 'codex-rs/core/src/broker_model_catalog_tests.rs'))

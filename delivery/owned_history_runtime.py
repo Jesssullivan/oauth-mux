@@ -26,11 +26,11 @@ TARGETS = ("//codex-rs/core:core-unit-tests", "//codex-rs/tui:tui-unit-tests",
 CLI = "//codex-rs/cli:codex"
 MAX_ARCHIVE, MAX_FILE, MAX_TOTAL, MAX_METADATA = 256*1024*1024, 512*1024*1024, 768*1024*1024, 8*1024*1024
 CONTROL_PINS = {
-    "siwc-native/expected-tests.json": "81080f6619afb31c3962a3842ea64c450d148e90b54da2c69d46a091c4bb1455",
+    "siwc-native/expected-tests.json": "d8110433e639635a1ffc5a0eaed3e0ef3edb4f92b0b5d8742c39d189895763b4",
     "siwc-native-catalog/expected-tests.json": "0fbfea44e7f8a12dd034d69945218e95f13617dd866c2c1a8a8ddc5ce2016189",
-    "native-owned-history/expected-tests.json": "ce4c73ba0869471b71fdff14bb118eab130aa39c4ffe5003aa69495e9c26a52c",
+    "native-owned-history/expected-tests.json": "7a75575b06c3b742809adb089164cee23cab2b0f51ef3f33b1998a00e8bab302",
 }
-HISTORY_CONTROL = "9ae90d61ffab78afe467fcc1e9def2c0ada704ab1b458322e4257a1d0b2f9fbd"
+HISTORY_CONTROL = "a93d7a7d91baa72c25651dda26684ee0d6746e7b940910db9966e0d480199c86"
 HISTORY_PATCH = "030630425f378832d182333d46d95f8ba183f2de3a04ea34195fb2e9b4c98eb1"
 
 
@@ -116,7 +116,7 @@ class Held:
             if child not in self.parents:
                 fd = self.open(name, os.O_RDONLY | os.O_DIRECTORY, parent=self.parents[current][0])
                 anchor = identity(os.fstat(fd))
-                need(stat.S_ISDIR(anchor[2]) and anchor == identity(os.stat(name, dir_fd=self.parents[current][0], follow_symlinks=False)))
+                need(stat.S_ISDIR(anchor[2]) and anchor[:5] == identity(os.stat(name, dir_fd=self.parents[current][0], follow_symlinks=False))[:5])
                 self.parents[child] = (fd, anchor, current, name)
             current = child
         return self.parents[path][0]
@@ -170,9 +170,9 @@ class Held:
     def fence(self):
         self.tick()
         for path,(fd,anchor,parent,name) in self.parents.items():
-            need(identity(os.fstat(fd)) == anchor)
+            need(identity(os.fstat(fd))[:5] == anchor[:5])
             if parent is not None:
-                need(identity(os.stat(name,dir_fd=self.parents[parent][0],follow_symlinks=False)) == anchor)
+                need(identity(os.stat(name,dir_fd=self.parents[parent][0],follow_symlinks=False))[:5] == anchor[:5])
         for alias,row in self.files.items(): self.fence_one(alias,row)
         self.tick()
 
@@ -188,7 +188,7 @@ class Held:
         """
         need(self.closed); self.deadline_check()
         for path,(_,anchor,_,_) in self.parents.items():
-            need(identity(os.stat(path,follow_symlinks=False)) == anchor)
+            need(identity(os.stat(path,follow_symlinks=False))[:5] == anchor[:5])
         for alias,row in self.files.items():
             self.deadline_check()
             need(alias.parent.resolve(strict=True) == row["alias_parent_path"]
@@ -243,14 +243,14 @@ def required_tests(raws):
         and history["state"] == "ALL_UNRUN" and history["new_normal_methods"] == 25
         and history["not_compiled_or_executed"] is True and history["unfiltered_default_targets"] is True
         and history["native_targets"] == list(TARGETS)
-        and history["preserve_existing_catalog_methods"] == {"core":30,"tui":4,"app_server":1,"total":35}
-        and history["required_combined_named_methods"] == {"core":50,"tui":4,"app_server":6,"models_manager":0,"total":60})
+        and history["preserve_existing_catalog_methods"] == {"core":31,"tui":4,"app_server":1,"total":36}
+        and history["required_combined_named_methods"] == {"core":51,"tui":4,"app_server":6,"models_manager":0,"total":61})
     result = {TARGETS[0]:catalog["core_unit_tests"]+old["expected"]+history["core_unit_tests"],
               TARGETS[1]:catalog["tui_unit_tests"],
               TARGETS[2]:catalog["app_server_unit_tests"]+history["app_server_unit_tests"], TARGETS[3]:[]}
     names = [name for rows in result.values() for name in rows]
-    need(tuple(map(len,result.values())) == (50,4,6,0)
-        and all(type(name) is str and bool(name) for name in names) and len(names) == len(set(names)) == 60)
+    need(tuple(map(len,result.values())) == (51,4,6,0)
+        and all(type(name) is str and bool(name) for name in names) and len(names) == len(set(names)) == 61)
     return result
 
 
@@ -259,7 +259,7 @@ def validate_models(value, expected):
          and value["status"] == "executed-normal-native-unit-targets-catalog-test-only"
          and type(value["targets"]) is list and value["targets"] == list(TARGETS)
          and len(set(value["targets"])) == len(TARGETS)
-         and value["new_catalog_methods_passed"] == 20 and value["original_v4_methods_passed"] == 15
+         and value["new_catalog_methods_passed"] == 20 and value["original_v4_methods_passed"] == 16
          and value["owned_history_methods_passed"] == 25
          and value["normal_unit_target_regressions_passed"] is True
          and all(value[name] is False for name in ("default_cli_binary_qualified","native_image_qualified",

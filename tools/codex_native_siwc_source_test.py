@@ -65,7 +65,7 @@ class SIWCSourceTests(unittest.TestCase):
         self.assertEqual(report['patch_sha256'][:-1], original['patch_sha256'])
         self.assertEqual(report['patch_sha256'][-1], source.sha(self.raw_patch))
         self.assertEqual(report['native_test_contract']['expected'], sorted(report['native_test_contract']['expected']))
-        self.assertEqual(len(report['native_test_contract']['expected']), 15)
+        self.assertEqual(len(report['native_test_contract']['expected']), 16)
         self.assertEqual(report['tracked_files'], len(after))
         self.assertEqual(report['inventory_sha256'], source.sha(source.canonical(report['source_inventory'])))
         self.assertTrue(all(report[flag] is False for flag in model.FALSE_FLAGS))

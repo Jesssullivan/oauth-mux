@@ -321,15 +321,15 @@ pub const Binding = struct {
         return .{ .invalidate_account_connections = account_changed or generation_changed, .clear_incremental_references = account_changed, .rebuild_from_native_context = account_changed };
     }
 
-    pub fn accepted(self: *Binding, request_id: []const u8) !void {
-        try self.checkRequest(request_id);
+    pub fn accepted(self: *Binding, request_id: []const u8, lease_id: []const u8) !void {
+        try self.checkAttempt(request_id, lease_id);
         if (self.state != .requesting and self.state != .accepted) return error.InvalidTransition;
         self.state = .accepted;
         self.accepted_events +|= 1;
     }
 
-    pub fn handoff(self: *Binding, request_id: []const u8, failure: Failure, alternate: Lease, now: i64) !RouteChange {
-        try self.checkRequest(request_id);
+    pub fn handoff(self: *Binding, request_id: []const u8, rejected_lease_id: []const u8, failure: Failure, alternate: Lease, now: i64) !RouteChange {
+        try self.checkAttempt(request_id, rejected_lease_id);
         if (self.state != .requesting or self.accepted_events > 0 or failure.acceptance != .not_accepted) return error.UnsafeReplay;
         if (self.alternate_used) return error.AlternateExhausted;
         switch (failure.kind) {
@@ -346,14 +346,16 @@ pub const Binding = struct {
         return .{ .invalidate_account_connections = true, .clear_incremental_references = true, .rebuild_from_native_context = true };
     }
 
-    pub fn complete(self: *Binding, request_id: []const u8) !void {
-        try self.checkRequest(request_id);
+    pub fn complete(self: *Binding, request_id: []const u8, lease_id: []const u8) !void {
+        try self.checkAttempt(request_id, lease_id);
         if (self.state != .requesting and self.state != .accepted) return error.InvalidTransition;
         self.state = .completed;
     }
 
-    fn checkRequest(self: Binding, request_id: []const u8) !void {
+    fn checkAttempt(self: Binding, request_id: []const u8, lease_id: []const u8) !void {
         if (self.request_id == null or !std.mem.eql(u8, self.request_id.?, request_id)) return error.RequestMismatch;
+        const current = self.current_lease orelse return error.InvalidTransition;
+        if (!std.mem.eql(u8, current.lease_id, lease_id)) return error.AttemptMismatch;
     }
 };
 
@@ -397,13 +399,31 @@ test "fixture preserves thread and retries one proven preacceptance rejection" {
     var binding: Binding = .{ .binding_id = "binding", .thread_id = "native-thread", .hook = fixture_hook, .refresh_ownership_acknowledged = true, .native_context_reconstructable = true };
     const first = try binding.begin("request", fixtureLease("first", "work", 1), 0);
     try std.testing.expect(first.clear_incremental_references);
-    const second = try binding.handoff("request", .{ .kind = .quota, .acceptance = .not_accepted }, fixtureLease("second", "research", 2), 0);
+    const second = try binding.handoff("request", "first", .{ .kind = .quota, .acceptance = .not_accepted }, fixtureLease("second", "research", 2), 0);
     try std.testing.expect(second.invalidate_account_connections and second.rebuild_from_native_context and !second.rerun_tools);
     try std.testing.expectEqualStrings("native-thread", binding.thread_id);
-    try std.testing.expectError(error.AlternateExhausted, binding.handoff("request", .{ .kind = .quota, .acceptance = .not_accepted }, fixtureLease("third", "home", 3), 0));
-    try binding.accepted("request");
-    try std.testing.expectError(error.UnsafeReplay, binding.handoff("request", .{ .kind = .quota, .acceptance = .not_accepted }, fixtureLease("third", "home", 3), 0));
-    try binding.complete("request");
+    try std.testing.expectError(error.AlternateExhausted, binding.handoff("request", "second", .{ .kind = .quota, .acceptance = .not_accepted }, fixtureLease("third", "home", 3), 0));
+    try binding.accepted("request", "second");
+    try std.testing.expectError(error.UnsafeReplay, binding.handoff("request", "second", .{ .kind = .quota, .acceptance = .not_accepted }, fixtureLease("third", "home", 3), 0));
+    try binding.complete("request", "second");
+}
+
+test "delayed primary events cannot mutate alternate and wrong leases or completed replays refuse" {
+    var binding: Binding = .{ .binding_id = "binding", .thread_id = "native-thread", .hook = fixture_hook, .refresh_ownership_acknowledged = true, .native_context_reconstructable = true };
+    _ = try binding.begin("request", fixtureLease("primary", "work", 1), 0);
+    _ = try binding.handoff("request", "primary", .{ .kind = .quota, .acceptance = .not_accepted }, fixtureLease("alternate", "research", 2), 0);
+    try std.testing.expectError(error.AttemptMismatch, binding.accepted("request", "primary"));
+    try std.testing.expectError(error.AttemptMismatch, binding.complete("request", "primary"));
+    try std.testing.expectError(error.AttemptMismatch, binding.handoff("request", "primary", .{ .kind = .quota, .acceptance = .not_accepted }, fixtureLease("third", "home", 3), 0));
+    try std.testing.expectError(error.AttemptMismatch, binding.accepted("request", "unrelated"));
+    try std.testing.expectEqual(@as(u64, 0), binding.accepted_events);
+    try std.testing.expectEqualStrings("alternate", binding.current_lease.?.lease_id);
+    try binding.accepted("request", "alternate");
+    try binding.complete("request", "alternate");
+    try std.testing.expectError(error.InvalidTransition, binding.complete("request", "alternate"));
+    try std.testing.expectError(error.AttemptMismatch, binding.complete("request", "primary"));
+    try std.testing.expectEqual(State.completed, binding.state);
+    try std.testing.expectEqualStrings("alternate", binding.current_lease.?.lease_id);
 }
 
 test "concurrent bindings do not mutate one another or borrow renewal authority" {
@@ -415,8 +435,8 @@ test "concurrent bindings do not mutate one another or borrow renewal authority"
     _ = try right.begin("right-request", fixtureLease("right-lease", "home", 1), 0);
     try std.testing.expectEqualStrings("work", left.current_lease.?.account_handle);
     try std.testing.expectEqualStrings("home", right.current_lease.?.account_handle);
-    try std.testing.expectError(error.RequestMismatch, left.accepted("right-request"));
-    try std.testing.expectError(error.UnsafeReplay, right.handoff("right-request", .{ .kind = .auth, .acceptance = .unknown }, fixtureLease("alternate", "research", 2), 0));
+    try std.testing.expectError(error.RequestMismatch, left.accepted("right-request", "left-lease"));
+    try std.testing.expectError(error.UnsafeReplay, right.handoff("right-request", "right-lease", .{ .kind = .auth, .acceptance = .unknown }, fixtureLease("alternate", "research", 2), 0));
 }
 
 test "opaque native context blocks attachment and reversible configuration preserves history paths" {
