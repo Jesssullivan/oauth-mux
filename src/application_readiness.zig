@@ -137,7 +137,7 @@ fn validateContext(input: Input, demand: domain.Demand) !void {
     switch (input.application) {
         .codex => if (!eql(demand.provider, "codex") or !eql(demand.audience, "https://chatgpt.com") or !eql(demand.resource.kind, "model")) return error.InvalidApplicationContext,
         .git => if (!eql(demand.provider, "github") or !eql(demand.audience, "https://github.com") or !eql(demand.resource.kind, "repository")) return error.InvalidApplicationContext,
-        .claude => if (!eql(demand.provider, "claude")) return error.InvalidApplicationContext,
+        .claude => if (!eql(demand.provider, "claude") or !eql(demand.audience, "https://api.anthropic.com")) return error.InvalidApplicationContext,
     }
 }
 fn sourceFor(state: *const domain.State, id: []const u8) ?domain.Source {
@@ -380,4 +380,22 @@ pub fn project(state: *const domain.State, input: Input) !Report {
     }
     finish(&result, demand.requires_capacity);
     return result;
+}
+
+test "Claude readiness requires acquisition provider and exact Anthropic audience" {
+    const input: Input = .{ .application = .claude, .revision = 1 };
+    var demand: domain.Demand = .{ .provider = "claude", .audience = "https://api.anthropic.com", .resource = .{ .kind = "model" }, .now = 1 };
+    try validateContext(input, demand);
+    demand.provider = "anthropic";
+    try std.testing.expectError(error.InvalidApplicationContext, validateContext(input, demand));
+    demand.provider = "claude";
+    for ([_][]const u8{
+        "http://api.anthropic.com",
+        "https://example.com",
+        "https://api.anthropic.com/",
+        "https://api.anthropic.com/v1/messages",
+    }) |audience| {
+        demand.audience = audience;
+        try std.testing.expectError(error.InvalidApplicationContext, validateContext(input, demand));
+    }
 }

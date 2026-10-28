@@ -8892,7 +8892,7 @@ pub const Engine = struct {
         if (eql(application, "enrollment") or d.purpose != .request) return error.WrongPurpose;
         if (profile == .siwc_responses) {
             try siwc_route.validateDemand(profile, application, d.provider, d.audience, d.purpose, d.resource);
-        } else if ((eql(application, "codex") and (!eql(d.provider, "codex") or !eql(d.audience, "https://chatgpt.com") or !eql(d.resource.kind, "model"))) or (eql(application, "git") and (!eql(d.provider, "github") or !eql(d.audience, "https://github.com"))) or (eql(application, "claude") and !eql(d.provider, "claude"))) return error.WrongPurpose;
+        } else if ((eql(application, "codex") and (!eql(d.provider, "codex") or !eql(d.audience, "https://chatgpt.com") or !eql(d.resource.kind, "model"))) or (eql(application, "git") and (!eql(d.provider, "github") or !eql(d.audience, "https://github.com"))) or (eql(application, "claude") and (!eql(d.provider, "claude") or !eql(d.audience, "https://api.anthropic.com")))) return error.WrongPurpose;
         // A typed representation normalizes field order and default values.
         // Scope order does not affect authority, but duplicate scopes are
         // malformed instead of silently changing the declared demand.
@@ -8974,7 +8974,11 @@ pub const Engine = struct {
         errdefer if (!committed) {
             _ = self.native_leases.pop();
         };
-        _ = try self.requests.issue(intent, &handle, grant.account_id, expires);
+        if (eql(application, "claude")) {
+            _ = try self.requests.issueWithGenerations(intent, &handle, grant.account_id, expires, grant.generation, route_generation);
+        } else {
+            _ = try self.requests.issue(intent, &handle, grant.account_id, expires);
+        }
         const issued = self.requests.attempt(application, &handle) orelse return error.UnknownLease;
         const key = creditKey(.request, &handle, issued.issued_sequence);
         try self.reserveOutcome(.{ .key = key, .owner_id = &handle, .secondary_id = grant.account_id, .source_id = grant.source_id, .grant_generation = grant.generation, .plan_bytes = report_plan.bytes, .plan_counts = report_plan.counts() });

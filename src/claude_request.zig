@@ -6,6 +6,8 @@ const authority = @import("request_authority.zig");
 const native_owner = @import("native_owner.zig");
 
 pub const protocol_version: u32 = 1;
+pub const provider_key = "claude";
+pub const anthropic_audience = "https://api.anthropic.com";
 pub const Support = enum { native_unsupported, compatible_hook };
 pub const NativeCapabilities = struct {
     protocol_version: u32 = 0,
@@ -63,6 +65,8 @@ pub const Demand = struct {
 
 fn validateDemand(demand: Demand) !void {
     for ([_][]const u8{ demand.provider, demand.audience, demand.purpose }) |value| try validateHandle(value);
+    if (!std.mem.eql(u8, demand.provider, provider_key)) return error.InvalidProvider;
+    if (!std.mem.eql(u8, demand.audience, anthropic_audience)) return error.InvalidAudience;
     if (demand.scopes.len > 64) return error.InvalidDemand;
     for (demand.scopes, 0..) |scope, index| {
         try validateHandle(scope);
@@ -324,8 +328,8 @@ const fixture_ref: native_owner.NativeRef = .{
 };
 const fixture_scopes = [_][]const u8{"model:request"};
 const fixture_demand: Demand = .{
-    .provider = "anthropic",
-    .audience = "https://api.anthropic.com",
+    .provider = provider_key,
+    .audience = anthropic_audience,
     .purpose = "request",
     .scopes = &fixture_scopes,
     .fingerprint = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
@@ -628,4 +632,28 @@ test "replacement native owner does not inherit another owner generation head" {
     binding.native_ref.attachment_generation += 1;
     const change = try binding.begin("synthetic-local-client-credential", "replacement", fixtureAccess(&lease_b, "account-b", 1), 0);
     try std.testing.expect(change.invalidate_account_connections and change.clear_incremental_references and change.rebuild_from_native_context);
+}
+
+test "Claude demand matches acquisition provider and exact Anthropic audience" {
+    var binding = fixtureBinding(std.testing.allocator);
+    defer binding.deinit();
+    var wrong_provider = fixtureAccess(&lease_a, "account-a", 1);
+    wrong_provider.demand.provider = "anthropic";
+    try std.testing.expectError(error.InvalidProvider, binding.begin("synthetic-local-client-credential", "wrong-provider", wrong_provider, 0));
+    for ([_][]const u8{
+        "http://api.anthropic.com",
+        "https://example.com",
+        "https://api.anthropic.com/",
+        "https://api.anthropic.com/v1/messages",
+    }) |audience| {
+        var wrong_audience = fixtureAccess(&lease_a, "account-a", 1);
+        wrong_audience.demand.audience = audience;
+        try std.testing.expectError(error.InvalidAudience, binding.begin("synthetic-local-client-credential", "wrong-audience", wrong_audience, 0));
+    }
+    try std.testing.expectEqual(@as(usize, 0), binding.routes.items.len);
+    _ = try binding.begin("synthetic-local-client-credential", "compatible", fixtureAccess(&lease_a, "account-a", 1), 0);
+    const record = binding.request_authority.record(binding.intent("compatible", fixture_demand).key).?;
+    try std.testing.expectEqualStrings("claude", record.intent.key.application);
+    try std.testing.expectEqualStrings(fixture_demand.fingerprint, record.intent.demand_fingerprint);
+    try std.testing.expectEqualStrings(anthropic_audience, binding.routes.items[0].demand.audience);
 }
