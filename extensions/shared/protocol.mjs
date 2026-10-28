@@ -49,7 +49,7 @@ export function exactOrigin(origin) {
   return origin;
 }
 
-function validateBrowserContext(context, adapter) {
+export function validateBrowserContext(context, adapter) {
   fields(context, ["storeId", "partitionKey", "firstPartyDomain"], ["storeId"]);
   id(context.storeId);
   optional(context, "firstPartyDomain", value => string(value, 256));
@@ -61,6 +61,22 @@ function validateBrowserContext(context, adapter) {
     if (exactOrigin(context.partitionKey.topLevelSite) !== adapter.origin) fail("wrong_cookie_partition");
     optional(context.partitionKey, "hasCrossSiteAncestor", boolean);
   }
+  return context;
+}
+
+export function selectedBrowserContext(storeId, adapter) {
+  const context = { storeId, firstPartyDomain: adapter.browserContext.firefoxFirstPartyDomain };
+  if (adapter.browserContext.partition === "origin") context.partitionKey = { topLevelSite: adapter.origin };
+  return validateBrowserContext(context, adapter);
+}
+
+export function sameBrowserContext(first, second, adapter) {
+  validateBrowserContext(first, adapter);
+  validateBrowserContext(second, adapter);
+  if (first.storeId !== second.storeId || (first.firstPartyDomain ?? "") !== (second.firstPartyDomain ?? "")) return false;
+  const firstPartition = Object.hasOwn(first, "partitionKey");
+  if (firstPartition !== Object.hasOwn(second, "partitionKey")) return false;
+  return !firstPartition || first.partitionKey.topLevelSite === second.partitionKey.topLevelSite;
 }
 
 function validateCookie(cookie, adapter, context) {
@@ -80,7 +96,7 @@ function validateCookie(cookie, adapter, context) {
   if (Object.hasOwn(cookie, "partitionKey")) {
     fields(cookie.partitionKey, ["topLevelSite", "hasCrossSiteAncestor"], ["topLevelSite"]);
     optional(cookie.partitionKey, "hasCrossSiteAncestor", boolean);
-    if (cookie.partitionKey.topLevelSite !== context.partitionKey.topLevelSite || (cookie.partitionKey.hasCrossSiteAncestor ?? null) !== (context.partitionKey.hasCrossSiteAncestor ?? null)) fail("wrong_cookie_partition");
+    if (cookie.partitionKey.topLevelSite !== context.partitionKey.topLevelSite || (context.partitionKey.hasCrossSiteAncestor !== undefined && cookie.partitionKey.hasCrossSiteAncestor !== context.partitionKey.hasCrossSiteAncestor)) fail("wrong_cookie_partition");
   }
 }
 
@@ -136,7 +152,7 @@ export function validateEnvelope(envelope, { allowFixture = false } = {}) {
   }
   const required = envelope.method === "browser.importGrant" ? ["capsule"] : envelope.method === "browser.observation" ? ["observation"] : envelope.method === "browser.connectOutcome" ? ["operationId"] : [];
   const extra = ["browser.connect", "browser.connectOutcome"].includes(envelope.method) ? ["operationId", "expectedRevision"] : envelope.method === "browser.disconnect" ? ["expectedGeneration", "operationId", "expectedRevision"] : required;
-  fields(envelope.params, ["sourceId", "adapter", "origin", "provenance", ...extra], ["sourceId", "adapter", "origin", "provenance", ...required]);
+  fields(envelope.params, ["sourceId", "adapter", "origin", "context", "provenance", ...extra], ["sourceId", "adapter", "origin", "context", "provenance", ...required]);
   optional(envelope.params, "operationId", value => id(value, 64));
   if (envelope.params.operationId === envelope.id) fail("invalid_fields");
   optional(envelope.params, "expectedRevision", authorityNumber);
@@ -147,10 +163,14 @@ export function validateEnvelope(envelope, { allowFixture = false } = {}) {
   let adapter;
   try { adapter = getAdapter(envelope.params.adapter, { allowFixture }); } catch { fail("unsupported_adapter"); }
   if (exactOrigin(envelope.params.origin) !== adapter.origin) fail("wrong_adapter_origin");
+  validateBrowserContext(envelope.params.context, adapter);
   // Every mutation carries the browser principal bound to its source context.
   // It authenticates a source, never a provider identity.
   validateProvenance(envelope.params.provenance);
-  if (envelope.method === "browser.importGrant") validateCapsule(envelope.params.capsule, adapter);
+  if (envelope.method === "browser.importGrant") {
+    validateCapsule(envelope.params.capsule, adapter);
+    if (!sameBrowserContext(envelope.params.context, envelope.params.capsule.context, adapter)) fail("wrong_cookie_partition");
+  }
   if (envelope.method === "browser.observation") {
     const observation = envelope.params.observation;
     fields(observation, ["resource", "unit", "value", "limit", "observedAt", "expiresAt"], ["resource", "unit", "value", "observedAt"]);

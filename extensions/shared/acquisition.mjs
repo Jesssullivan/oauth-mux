@@ -1,4 +1,4 @@
-import { AcquisitionError, validateCapsule } from "./protocol.mjs";
+import { AcquisitionError, validateCapsule, selectedBrowserContext, validateBrowserContext } from "./protocol.mjs";
 import { ADAPTERS, getAdapter } from "./adapters.mjs";
 
 export function projectCookieChange(changeInfo, { allowFixture = false } = {}) {
@@ -16,12 +16,14 @@ export function projectCookieChange(changeInfo, { allowFixture = false } = {}) {
 }
 
 // Raw values exist only in this function's ephemeral capsule and native message.
-export async function acquireGrant({ adapter, storeId, cookies, readStorage, now, browserKind = "chromium" }) {
+export async function acquireGrant({ adapter, storeId, context: requestedContext, cookies, readStorage, now, browserKind = "chromium" }) {
   if (adapter.grantExport !== "enabled") throw new AcquisitionError("grant_export_unproven");
   if (!["chromium", "firefox"].includes(browserKind) || !["unpartitioned", "origin"].includes(adapter.browserContext?.partition) || typeof adapter.browserContext.firefoxFirstPartyDomain !== "string") throw new AcquisitionError("browser_context_unproven");
   const capturedAt = Math.floor(now());
   if (!Number.isSafeInteger(capturedAt) || capturedAt < 0) throw new AcquisitionError("invalid_capture_time");
   if (typeof storeId !== "string" || !/^[A-Za-z0-9._:-]{1,128}$/.test(storeId)) throw new AcquisitionError("invalid_cookie_store");
+  const context = requestedContext === undefined ? selectedBrowserContext(storeId, adapter) : validateBrowserContext(requestedContext, adapter);
+  if (context.storeId !== storeId) throw new AcquisitionError("wrong_cookie_partition");
   const exportedCookies = [];
   for (const rule of adapter.cookies) {
     const query = { url: `${adapter.origin}${rule.path}`, name: rule.name, storeId };
@@ -46,11 +48,6 @@ export async function acquireGrant({ adapter, storeId, cookies, readStorage, now
     }
   }
   const storage = adapter.storageKeys.length ? await readStorage(adapter.origin, adapter.storageKeys, { storeId, browserKind, browserContext: adapter.browserContext }) : [];
-  const context = { storeId, firstPartyDomain: adapter.browserContext.firefoxFirstPartyDomain };
-  if (adapter.browserContext.partition === "origin") {
-    context.partitionKey = { topLevelSite: adapter.origin };
-    if (Object.hasOwn(exportedCookies[0]?.partitionKey ?? {}, "hasCrossSiteAncestor")) context.partitionKey.hasCrossSiteAncestor = exportedCookies[0].partitionKey.hasCrossSiteAncestor;
-  }
   const capsule = { kind: "browser_session", purpose: adapter.purpose, audience: adapter.audience, renewalAuthority: adapter.renewalAuthority, browserBound: adapter.browserBound, capturedAt, context, cookies: exportedCookies, storage };
   const expiries = exportedCookies.filter(cookie => !cookie.session).map(cookie => Math.floor(cookie.expirationDate));
   if (expiries.length) capsule.expiresAt = Math.min(...expiries);

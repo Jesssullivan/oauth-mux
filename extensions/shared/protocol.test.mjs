@@ -36,7 +36,7 @@ test("health result is a bounded capability projection with exact protocol and c
 
 test("source mutations require principal provenance before transport", () => {
   for (const method of ["browser.reconcile", "browser.disconnect"]) {
-    const envelope = { version: 1, id: "mutation-1", method, params: { sourceId: "source-1", adapter: "fixture", origin: "https://fixture.invalid" } };
+    const envelope = { version: 1, id: "mutation-1", method, params: { sourceId: "source-1", adapter: "fixture", origin: "https://fixture.invalid", context: { storeId: "container-4", firstPartyDomain: "" } } };
     assert.throws(() => validateEnvelope(envelope, { allowFixture: true }), failCode("invalid_fields"));
     assert.equal(validateEnvelope({ ...envelope, params: { ...envelope.params, provenance } }, { allowFixture: true }).method, method);
     assert.throws(() => validateEnvelope({ ...envelope, params: { ...envelope.params, provenance: { ...provenance, channel: "development" } } }, { allowFixture: true }), failCode("incompatible_native_host"));
@@ -47,21 +47,21 @@ test("envelope makers derive channel intent from the packaged configuration", ()
   const principal = { browser: provenance.browser, extensionId: provenance.extensionId };
   assert.equal(makeHealthEnvelope("health-1", principal).params.provenance.channel, "release");
   const adapter = getAdapter("fixture", { allowFixture: true });
-  const args = { requestId: "mutation-1", sourceId: "source-1", adapter, method: "browser.reconcile", extra: { provenance: principal } };
+  const args = { requestId: "mutation-1", sourceId: "source-1", adapter, method: "browser.reconcile", extra: { context: { storeId: "container-4", firstPartyDomain: "" }, provenance: principal } };
   assert.equal(makeEnvelope(args, { allowFixture: true }).params.provenance.channel, "release");
-  assert.throws(() => makeEnvelope({ ...args, extra: { provenance: { ...principal, channel: "development" } } }, { allowFixture: true }), failCode("incompatible_native_host"));
+  assert.throws(() => makeEnvelope({ ...args, extra: { context: args.extra.context, provenance: { ...principal, channel: "development" } } }, { allowFixture: true }), failCode("incompatible_native_host"));
 });
 
 test("Connect outcome wire has separate operation intent and exact u64 authority bounds", () => {
   const adapter = getAdapter("codex");
-  const query = makeEnvelope({ requestId: "correlation", sourceId: "source", adapter, method: "browser.connectOutcome", extra: { operationId: "operation", expectedRevision: "18446744073709551615", provenance } });
+  const query = makeEnvelope({ requestId: "correlation", sourceId: "source", adapter, method: "browser.connectOutcome", extra: { operationId: "operation", expectedRevision: "18446744073709551615", context: { storeId: "container-4", firstPartyDomain: "" }, provenance } });
   assert.notEqual(query.id, query.params.operationId);
   assert.equal(query.params.expectedRevision, "18446744073709551615");
   for (const value of [1, "01", "-1", "18446744073709551616", "1.0", ""]) assert.throws(() => validateEnvelope({ ...query, params: { ...query.params, expectedRevision: value } }));
   for (const extra of [{ capsule: {} }, { expectedGeneration: "1" }, { identity: "inferred" }]) assert.throws(() => validateEnvelope({ ...query, params: { ...query.params, ...extra } }), failCode("invalid_fields"));
   assert.throws(() => validateEnvelope({ ...query, params: { ...query.params, provenance: { ...provenance, channel: "development" } } }), failCode("incompatible_native_host"));
   const connect = { ...query, method: "browser.connect" };
-  assert.throws(() => validateEnvelope({ ...connect, params: { sourceId: "source", adapter: "codex", origin: adapter.origin, provenance, operationId: "operation" } }), failCode("invalid_fields"));
+  assert.throws(() => validateEnvelope({ ...connect, params: { sourceId: "source", adapter: "codex", origin: adapter.origin, context: { storeId: "container-4", firstPartyDomain: "" }, provenance, operationId: "operation" } }), failCode("invalid_fields"));
   const remove = { ...query, method: "browser.disconnect" };
   assert.throws(() => validateEnvelope(remove), failCode("invalid_fields"));
   assert.equal(validateEnvelope({ ...remove, params: { ...remove.params, expectedGeneration: "1" } }).params.expectedGeneration, "1");
@@ -106,7 +106,7 @@ function portFixture(healthResult) {
 }
 
 test("same-port health fences wrong channel and invalid response before posting mutation", async () => {
-  const mutation = { version: 1, id: "mutation-1", method: "browser.disconnect", params: { sourceId: "source-1", adapter: "fixture", origin: "https://fixture.invalid", provenance } };
+  const mutation = { version: 1, id: "mutation-1", method: "browser.disconnect", params: { sourceId: "source-1", adapter: "fixture", origin: "https://fixture.invalid", context: { storeId: "container-4", firstPartyDomain: "" }, provenance } };
   for (const [health, code] of [[response({ channel: "development" }), "incompatible_native_host"], [response({ provider_access: true }), "invalid_native_response"], [response({ capabilities: [] }), "invalid_fields"]]) {
     const fixture = portFixture(health);
     await assert.rejects(sendNativeRequest(fixture.api, mutation, { healthEnvelope: makeHealthEnvelope("health-1", provenance) }), failCode(code));
@@ -117,7 +117,7 @@ test("same-port health fences wrong channel and invalid response before posting 
 });
 
 test("valid health posts the original stable mutation ID on its existing port", async () => {
-  const mutation = { version: 1, id: "mutation-stable", method: "browser.disconnect", params: { sourceId: "source-1", adapter: "fixture", origin: "https://fixture.invalid", provenance } };
+  const mutation = { version: 1, id: "mutation-stable", method: "browser.disconnect", params: { sourceId: "source-1", adapter: "fixture", origin: "https://fixture.invalid", context: { storeId: "container-4", firstPartyDomain: "" }, provenance } };
   const fixture = portFixture(response());
   const result = await sendNativeRequest(fixture.api, mutation, { healthEnvelope: makeHealthEnvelope("health-1", provenance) });
   assert.equal(fixture.opened(), 1);

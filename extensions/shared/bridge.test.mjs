@@ -13,7 +13,7 @@ const adapter = getAdapter("fixture", { allowFixture: true });
 const fakeValue = "synthetic-test-value";
 const cookie = (overrides = {}) => ({ name: "omux_fixture_session", value: fakeValue, domain: "fixture.invalid", path: "/", secure: true, httpOnly: true, hostOnly: true, session: false, sameSite: "lax", storeId: "container-4", expirationDate: 1200.75, ...overrides });
 const capsule = (overrides = {}) => ({ kind: "browser_session", purpose: "identity_observation", audience: adapter.audience, renewalAuthority: "external", browserBound: false, capturedAt: 1000, expiresAt: 1200, context: { storeId: "container-4", firstPartyDomain: "" }, cookies: [cookie()], storage: [], ...overrides });
-const envelope = (method, extra = {}, overrides = {}) => ({ version: 1, id: "request-1", method, params: { sourceId: "source-1", adapter: "fixture", origin: adapter.origin, provenance: { browser: "firefox", extensionId: "browser-sources@omux.xoxd.ai", channel: "release" }, ...extra }, ...overrides });
+const envelope = (method, extra = {}, overrides = {}) => ({ version: 1, id: "request-1", method, params: { sourceId: "source-1", adapter: "fixture", origin: adapter.origin, context: { storeId: "container-4", firstPartyDomain: "" }, provenance: { browser: "firefox", extensionId: "browser-sources@omux.xoxd.ai", channel: "release" }, ...extra }, ...overrides });
 const fixtureOptions = { allowFixture: true };
 const fails = (code) => error => error instanceof AcquisitionError && error.code === code;
 
@@ -97,6 +97,28 @@ test("protocol rejects general control methods, arbitrary origins and extra fiel
   assert.throws(() => validateEnvelope(connect), fails("unsupported_adapter"));
 });
 
+test("source requests require selected context and imports cannot cross store or partition", () => {
+  const cases = [
+    ["browser.connect", {}],
+    ["browser.connectOutcome", { operationId: "operation" }],
+    ["browser.reconcile", {}],
+    ["browser.disconnect", {}],
+    ["browser.observation", { observation: { resource: "fixture.calls", unit: "calls", value: 1, observedAt: 1000 } }],
+    ["browser.importGrant", { capsule: capsule() }],
+  ];
+  for (const [method, extra] of cases) {
+    const candidate = envelope(method, extra);
+    assert.equal(validateEnvelope(candidate, fixtureOptions), candidate);
+    const missing = structuredClone(candidate);
+    delete missing.params.context;
+    assert.throws(() => validateEnvelope(missing, fixtureOptions), fails("invalid_fields"));
+  }
+  const request = envelope("browser.importGrant", { capsule: capsule() });
+  for (const context of [{ storeId: "other-store", firstPartyDomain: "" }, { storeId: "container-4", firstPartyDomain: "", partitionKey: null }, { storeId: "container-4", firstPartyDomain: "", partitionKey: "https://fixture.invalid" }]) {
+    assert.throws(() => validateEnvelope({ ...request, params: { ...request.params, context } }, fixtureOptions));
+  }
+});
+
 test("grant authority stays external and purpose-limited, with bounded provider validity", () => {
   assert.equal(validateCapsule(capsule(), adapter).expiresAt, 1200);
   for (const value of [capsule({ purpose: "terminal_api" }), capsule({ audience: "https://other.invalid" }), capsule({ renewalAuthority: "omux" }), capsule({ browserBound: true })]) assert.throws(() => validateCapsule(value, adapter), fails("invalid_grant_authority"));
@@ -148,6 +170,11 @@ test("unpartitioned acquisition queries only declared cookies and filters unrela
   assert.equal(captured.capturedAt, 1000);
   assert.equal(captured.expiresAt, 1200);
   assert.equal(captured.renewalAuthority, "external");
+  for (const context of [{ storeId: "other-store", firstPartyDomain: "" }, { storeId: "container-4", firstPartyDomain: "", partitionKey: null }]) {
+    let reads = 0;
+    await assert.rejects(acquireGrant({ adapter, storeId: "container-4", context, now: () => 1000, cookies: { async getAll() { reads++; return [good]; } }, readStorage: async () => [] }));
+    assert.equal(reads, 0);
+  }
 });
 
 test("partitioned Firefox acquisition explicitly supplies adapter-declared partition and FPI context", async () => {
@@ -228,7 +255,9 @@ test("connect and reconcile persist opaque provenance only and reuse source afte
   assert.deepEqual(await mock.service.command({ command: "connect", adapter: "fixture" }), { ok: true, status: "grant_submitted" });
   assert.deepEqual(mock.messages.map(message => message.method), ["browser.connect", "browser.importGrant"]);
   const firstSourceId = mock.messages[0].params.sourceId;
-  assert.deepEqual(mock.persisted.omuxSourceMetadataV1, [{ adapter: "fixture", storeId: "container-4", sourceId: firstSourceId }]);
+  assert.deepEqual(mock.persisted.omuxSourceMetadataV1, [{ adapter: "fixture", storeId: "container-4", sourceId: firstSourceId, firstPartyDomain: "" }]);
+  assert.equal(mock.messages.every(message => message.params.context.storeId === "container-4"), true);
+  assert.equal(mock.messages[1].params.context.storeId, mock.messages[1].params.capsule.context.storeId);
   assert.equal(JSON.stringify(mock.persisted).includes(fakeValue), false);
   assert.equal(mock.messages[0].params.provenance.extensionId, mock.api.runtime.id);
   assert.equal(mock.messages.every(message => message.params.provenance.channel === "release"), true);
@@ -1305,7 +1334,7 @@ function connectOutcomeMock(selectedAdapter = "codex") {
   const mock = browserMock({ selectedAdapter });
   const daemon = { revision: 1n, sources: new Map(), receipts: new Map(), lose: new Set(), permission: true, revokeOnBootstrap: false };
   mock.api.permissions.contains = async value => { assert.deepEqual(value.permissions, ["cookies"]); return daemon.permission; };
-  const intent = message => JSON.stringify({ method: message.method, sourceId: message.params.sourceId, adapter: message.params.adapter, origin: message.params.origin, provenance: message.params.provenance, operationId: message.params.operationId, expectedRevision: message.params.expectedRevision, expectedGeneration: message.params.expectedGeneration ?? null });
+  const intent = message => JSON.stringify({ method: message.method, sourceId: message.params.sourceId, adapter: message.params.adapter, origin: message.params.origin, context: message.params.context, provenance: message.params.provenance, operationId: message.params.operationId, expectedRevision: message.params.expectedRevision, expectedGeneration: message.params.expectedGeneration ?? null });
   mock.api.runtime.connectNative = () => nativePort({ messages: mock.messages, connectRecovery: true, mutationReply(message) {
     const params = message.params;
     const source = daemon.sources.get(params.sourceId);
@@ -1396,10 +1425,26 @@ test("lost outcome-query reply retains original operation and retry remains read
   assert.equal(mock.persisted.omuxSourceStatesV1[source.sourceId], "completion_unknown");
   await mock.restart().reconcileSources();
   assert.deepEqual(mock.messages.slice(before).map(message => message.method), ["browser.connectOutcome", "browser.connectOutcome"]);
+  assert.deepEqual(mock.messages.slice(before).map(message => message.params.context), [mock.messages[0].params.context, mock.messages[0].params.context]);
   assert.equal(mock.daemon.revision, revision);
   assert.equal(mock.daemon.sources.get(source.sourceId).generation, 1n);
   assert.equal(mock.daemon.receipts.size, 1);
   assert.deepEqual(mock.persisted.omuxSourceRequestsV1, {});
+  assert.deepEqual(mock.cookieQueries, []);
+});
+
+test("operation ID reuse with conflicting store context is refused without capture", async () => {
+  const mock = connectOutcomeMock();
+  mock.daemon.lose.add("browser.connect");
+  await assert.rejects(mock.service.command({ command: "connect", adapter: "codex" }), fails("native_host_unavailable"));
+  const source = mock.persisted.omuxSourceMetadataV1[0];
+  source.storeId = "other-store";
+  mock.api.tabs.query = async () => [{ id: 7, url: "https://chatgpt.com/settings", cookieStoreId: "other-store", incognito: false }];
+  mock.api.cookies.getAllCookieStores = async () => [{ id: "other-store", tabIds: [7] }];
+  await assert.rejects(mock.restart().command({ command: "reconcile", adapter: "codex" }), fails("daemon_rejected_request"));
+  assert.deepEqual(mock.messages.map(message => message.method), ["browser.connect", "browser.connectOutcome"]);
+  assert.notDeepEqual(mock.messages[1].params.context, mock.messages[0].params.context);
+  assert.equal(mock.daemon.receipts.size, 1);
   assert.deepEqual(mock.cookieQueries, []);
 });
 
@@ -1748,6 +1793,37 @@ test("overflow and failure arriving during reconciliation are fenced until a new
   const second = await mock.service.reconcileSources();
   assert.deepEqual(second.degraded, []);
   assert.equal(mock.messages.length, 2);
+});
+
+test("malformed saved partition context fails closed before selection or native work", async () => {
+  const mock = browserMock();
+  mock.persisted.omuxSourceMetadataV1 = [{ adapter: "fixture", sourceId: "partition-conflict", storeId: "container-4", partitionKey: null }];
+  await assert.rejects(mock.service.command({ command: "status", adapter: "fixture" }), fails("invalid_source_metadata"));
+  await assert.rejects(mock.service.command({ command: "connect", adapter: "fixture" }), fails("invalid_source_metadata"));
+  assert.deepEqual(mock.messages, []);
+  assert.deepEqual(mock.cookieQueries, []);
+});
+
+test("disconnect and unsupported forget fence exact context without capsule metadata", async () => {
+  const mock = browserMock();
+  await mock.service.command({ command: "connect", adapter: "fixture" });
+  const source = mock.persisted.omuxSourceMetadataV1[0];
+  const independent = { adapter: "fixture", sourceId: "independent-source", storeId: "independent-store", firstPartyDomain: "" };
+  mock.persisted.omuxSourceMetadataV1.push(independent);
+  mock.persisted.omuxSourceStatesV1[independent.sourceId] = "connected_schema_unproven";
+  const status = await mock.service.command({ command: "status", adapter: "fixture" });
+  assert.equal(JSON.stringify(status).includes(fakeValue), false);
+  assert.equal(JSON.stringify(status).includes("capsule"), false);
+  const before = mock.messages.length;
+  await assert.rejects(mock.service.command({ command: "forget", adapter: "fixture" }), fails("invalid_command"));
+  assert.equal(mock.messages.length, before);
+  await mock.service.command({ command: "disconnect", adapter: "fixture", sourceId: source.sourceId });
+  const removal = mock.messages.at(-1);
+  assert.equal(removal.method, "browser.disconnect");
+  assert.deepEqual(removal.params.context, mock.messages[0].params.context);
+  assert.deepEqual(mock.persisted.omuxSourceMetadataV1, [independent]);
+  assert.equal(JSON.stringify(mock.persisted).includes(fakeValue), false);
+  assert.equal(JSON.stringify(mock.persisted).includes("capsule"), false);
 });
 
 test("generated manifests grant no blanket sites, page scripts, browser debugging, or fixture origin", async () => {

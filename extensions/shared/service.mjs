@@ -1,6 +1,6 @@
 import { getAdapter, hostPermission } from "./adapters.mjs";
 import { acquireGrant, projectCookieChange } from "./acquisition.mjs";
-import { AcquisitionError, makeEnvelope, makeHealthEnvelope, validateResponse, validateConnectOutcome, authorityNumber } from "./protocol.mjs";
+import { AcquisitionError, makeEnvelope, makeHealthEnvelope, validateResponse, validateConnectOutcome, authorityNumber, selectedBrowserContext, validateBrowserContext, sameBrowserContext } from "./protocol.mjs";
 import { sendNativeRequest, requestNativeHealth } from "./native.mjs";
 
 const STORAGE_KEY = "omuxSourceMetadataV1";
@@ -13,6 +13,24 @@ const DEGRADED = new Set(["cookie_work_overflow", "cleanup_failed", "cleanup_def
 const STATES = new Set(["pending_connection", "connected_schema_unproven", "grant_submitted", "completion_unknown", "pending_disconnect"]);
 const COMMANDS = new Set(["connect", "reconcile", "disconnect", "status"]);
 const REQUEST_ID = /^[A-Za-z0-9._:-]{1,64}$/;
+
+function sourceContext(source, adapter) {
+  const context = { storeId: source.storeId };
+  if (Object.hasOwn(source, "firstPartyDomain")) context.firstPartyDomain = source.firstPartyDomain;
+  if (Object.hasOwn(source, "partitionKey")) {
+    if (Object.hasOwn(source.partitionKey ?? {}, "hasCrossSiteAncestor")) throw new AcquisitionError("invalid_source_metadata");
+    context.partitionKey = source.partitionKey;
+  }
+  return validateBrowserContext(context, adapter);
+}
+
+function sourceWithContext(adapter, context, sourceId) {
+  return { adapter: adapter.id, storeId: context.storeId, sourceId, firstPartyDomain: context.firstPartyDomain ?? "", ...(Object.hasOwn(context, "partitionKey") ? { partitionKey: context.partitionKey } : {}) };
+}
+
+function sameSourceContext(source, context, adapter) {
+  return sameBrowserContext(sourceContext(source, adapter), context, adapter);
+}
 
 function validPendingRequest(value) {
   if (!value || typeof value !== "object" || Array.isArray(value) || typeof value.id !== "string" || !REQUEST_ID.test(value.id) || !["browser.connect", "browser.disconnect", "browser.reconcile", "browser.importGrant"].includes(value.method)) return false;
@@ -162,9 +180,19 @@ export class BrowserService {
     const saved = await this.api.storage.local.get(STORAGE_KEY);
     const entries = saved[STORAGE_KEY] ?? [];
     // Treat browser storage as untrusted input; no credentials ever enter it.
-    if (!Array.isArray(entries) || entries.length > 64 || entries.some(entry => !entry || Object.keys(entry).sort().join(",") !== "adapter,sourceId,storeId" || typeof entry.sourceId !== "string" || !/^[A-Za-z0-9._:-]{1,128}$/.test(entry.sourceId) || typeof entry.storeId !== "string" || !entry.storeId || entry.storeId.length > 128)) throw new AcquisitionError("invalid_source_metadata");
-    if (new Set(entries.map(entry => entry.sourceId)).size !== entries.length || new Set(entries.map(entry => JSON.stringify([entry.adapter, entry.storeId]))).size !== entries.length) throw new AcquisitionError("invalid_source_metadata");
-    for (const entry of entries) getAdapter(entry.adapter, { allowFixture: this.allowFixture });
+    if (!Array.isArray(entries) || entries.length > 64) throw new AcquisitionError("invalid_source_metadata");
+    const sourceIds = new Set();
+    const contexts = new Set();
+    for (const entry of entries) {
+      try {
+        if (!entry || typeof entry !== "object" || Array.isArray(entry) || Object.keys(entry).some(key => !["adapter", "sourceId", "storeId", "partitionKey", "firstPartyDomain"].includes(key)) || typeof entry.sourceId !== "string" || !/^[A-Za-z0-9._:-]{1,128}$/.test(entry.sourceId)) throw new AcquisitionError("invalid_source_metadata");
+        const adapter = getAdapter(entry.adapter, { allowFixture: this.allowFixture });
+        const context = sourceContext(entry, adapter);
+        sourceIds.add(entry.sourceId);
+        contexts.add(JSON.stringify([entry.adapter, context.storeId, context.firstPartyDomain ?? "", context.partitionKey?.topLevelSite ?? null]));
+      } catch { throw new AcquisitionError("invalid_source_metadata"); }
+    }
+    if (sourceIds.size !== entries.length || contexts.size !== entries.length) throw new AcquisitionError("invalid_source_metadata");
     return entries;
   }
 
@@ -208,7 +236,8 @@ export class BrowserService {
         if (tab && !tab.incognito && origin === adapter.origin) {
           const stores = tab.cookieStoreId ? [] : await this.api.cookies?.getAllCookieStores?.() ?? [];
           const storeId = tab.cookieStoreId ?? stores.find(candidate => candidate.tabIds?.includes(tab.id))?.id;
-          const source = sources.find(source => source.storeId === storeId);
+          const context = selectedBrowserContext(storeId, adapter);
+          const source = sources.find(source => sameSourceContext(source, context, adapter));
           connection = source ? states[source.sourceId] ?? "pending_connection" : "disconnected";
         } else if (!tab && sources.length === 1) connection = states[sources[0].sourceId] ?? "pending_connection";
       } catch { connection = sources.length ? "select_source_context" : "disconnected"; }
@@ -224,7 +253,7 @@ export class BrowserService {
     await this.setState(source, "pending_disconnect");
     await this.send(source, adapter, "browser.disconnect");
     const entries = await this.metadata();
-    if (!entries.some(entry => entry.sourceId === source.sourceId && entry.adapter === source.adapter && entry.storeId === source.storeId)) throw new AcquisitionError("source_not_connected");
+    if (!entries.some(entry => entry.sourceId === source.sourceId && entry.adapter === source.adapter && sameSourceContext(entry, sourceContext(source, adapter), adapter))) throw new AcquisitionError("source_not_connected");
     const states = await this.states();
     delete states[source.sourceId];
     // Retain the exact removal descriptor throughout local retirement. Even a
@@ -254,7 +283,7 @@ export class BrowserService {
   async connectOutcome(source, adapter, operationId, expectedRevision) {
     const budget = this.activeBudget;
     if (budget && (budget.items >= 8 || this.monotonicNow() >= budget.deadline)) throw new AcquisitionError("startup_budget_exhausted");
-    const request = makeEnvelope({ requestId: this.randomId(), sourceId: source.sourceId, adapter, method: "browser.connectOutcome", extra: { operationId, ...(expectedRevision === undefined ? {} : { expectedRevision }), provenance: { browser: this.browserKind, extensionId: this.api.runtime.id } } }, { allowFixture: this.allowFixture });
+    const request = makeEnvelope({ requestId: this.randomId(), sourceId: source.sourceId, adapter, method: "browser.connectOutcome", extra: { operationId, ...(expectedRevision === undefined ? {} : { expectedRevision }), context: sourceContext(source, adapter), provenance: { browser: this.browserKind, extensionId: this.api.runtime.id } } }, { allowFixture: this.allowFixture });
     if (budget) budget.items++;
     const response = await sendNativeRequest(this.api, request, { ...this.nativeOptions, healthEnvelope: makeHealthEnvelope(this.randomId(), { browser: this.browserKind, extensionId: this.api.runtime.id }), timeoutMs: Math.min(this.nativeOptions?.timeoutMs ?? 10000, Math.max(1, Math.floor(budget ? budget.deadline - this.monotonicNow() : 10000))) });
     const outcome = validateConnectOutcome(response, request.id, source.sourceId, operationId);
@@ -265,7 +294,7 @@ export class BrowserService {
   async recoverConnect(source, adapter, pending, forRemoval = false) {
     if (!pending?.operationId) throw new AcquisitionError("connect_outcome_unknown");
     const outcome = await this.connectOutcome(source, adapter, pending.operationId, pending.expectedRevision);
-    if (!(await this.metadata()).some(entry => entry.sourceId === source.sourceId && entry.adapter === source.adapter && entry.storeId === source.storeId)) throw new AcquisitionError("source_not_connected");
+    if (!(await this.metadata()).some(entry => entry.sourceId === source.sourceId && entry.adapter === source.adapter && sameSourceContext(entry, sourceContext(source, adapter), adapter))) throw new AcquisitionError("source_not_connected");
     const requests = await this.requests();
     if (JSON.stringify(requests[source.sourceId]) !== JSON.stringify(pending)) throw new AcquisitionError("uncertain_operation");
     const current = outcome.outcome === "committed" && outcome.current_generation === outcome.connect_generation;
@@ -340,7 +369,7 @@ export class BrowserService {
     } else if (pending?.resolvedConnect) removalIntent = { operationId: pending.operationId, expectedRevision: pending.expectedRevision };
     const retainedConnect = resolvedConnect ? { id: resolvedConnect.id, operationId: resolvedConnect.operationId, expectedRevision: resolvedConnect.expectedRevision, generation: resolvedConnect.generation } : pending?.resolvedConnect;
     const generationFence = retainedConnect ? { expectedGeneration: retainedConnect.generation } : {};
-    const envelope = makeEnvelope({ requestId, sourceId: source.sourceId, adapter, method, extra: { ...extra, ...connectIntent, ...removalIntent, ...generationFence, provenance: { browser: this.browserKind, extensionId: this.api.runtime.id } } }, { allowFixture: this.allowFixture });
+    const envelope = makeEnvelope({ requestId, sourceId: source.sourceId, adapter, method, extra: { ...extra, ...connectIntent, ...removalIntent, ...generationFence, context: sourceContext(source, adapter), provenance: { browser: this.browserKind, extensionId: this.api.runtime.id } } }, { allowFixture: this.allowFixture });
     const superseded = supersedesImport ? { id: pending.id, method: pending.method } : pending?.superseded;
     requests[source.sourceId] = { id: requestId, method, ...connectIntent, ...removalIntent, ...(retainedConnect ? { ...generationFence, resolvedConnect: retainedConnect } : {}), ...(superseded ? { superseded } : {}) };
     await this.write({ [REQUEST_KEY]: requests });
@@ -386,7 +415,7 @@ export class BrowserService {
     const stores = await this.api.cookies.getAllCookieStores();
     const store = stores.find(candidate => candidate.tabIds?.includes(tab.id) && (!tab.cookieStoreId || candidate.id === tab.cookieStoreId));
     if (!store || typeof store.id !== "string") throw new AcquisitionError("cookie_store_unavailable");
-    return { storeId: store.id };
+    return selectedBrowserContext(store.id, adapter);
   }
 
   command(command) {
@@ -427,7 +456,8 @@ export class BrowserService {
             if (origin === adapter.origin) {
               const stores = tab.cookieStoreId ? [] : await this.api.cookies?.getAllCookieStores?.() ?? [];
               const storeId = tab.cookieStoreId ?? stores.find(candidate => candidate.tabIds?.includes(tab.id))?.id;
-              selected = sources.find(source => source.storeId === storeId);
+              const context = selectedBrowserContext(storeId, adapter);
+              selected = sources.find(source => sameSourceContext(source, context, adapter));
               if (!selected) throw new AcquisitionError("source_not_connected");
             } else throw new AcquisitionError("select_source_context");
           }
@@ -443,13 +473,13 @@ export class BrowserService {
         }
         return { ok: true, status: "disconnected" };
       }
-      const { storeId } = await this.context(adapter);
-      let source = entries.find(entry => entry.adapter === adapter.id && entry.storeId === storeId);
+      const selectedContext = await this.context(adapter);
+      let source = entries.find(entry => entry.adapter === adapter.id && sameSourceContext(entry, selectedContext, adapter));
       if (command.command === "connect") {
         if (source && (await this.states())[source.sourceId] === "pending_disconnect") throw new AcquisitionError("disconnect_pending");
         if (!source) {
           if (entries.length >= 64) throw new AcquisitionError("source_limit_reached");
-          source = { adapter: adapter.id, storeId, sourceId: this.randomId() };
+          source = sourceWithContext(adapter, selectedContext, this.randomId());
           // Persist only metadata before dispatch to retain the same source ID.
           // Legacy correlation IDs alone still cannot settle an outcome.
           // Recovery-capable hosts receive a separate durable operation intent.
@@ -477,7 +507,7 @@ export class BrowserService {
 
   async capture(source, adapter) {
     if (adapter.grantExport !== "enabled") return;
-    const capsule = await acquireGrant({ adapter, storeId: source.storeId, cookies: this.api.cookies, readStorage: this.readStorage, now: this.now, browserKind: this.browserKind });
+    const capsule = await acquireGrant({ adapter, storeId: source.storeId, context: sourceContext(source, adapter), cookies: this.api.cookies, readStorage: this.readStorage, now: this.now, browserKind: this.browserKind });
     // Provider identity is verified by the daemon, not inferred from source IDs.
     await this.send(source, adapter, "browser.importGrant", { capsule });
   }
