@@ -5570,6 +5570,7 @@ def _main(argv, admission_resources, retirement_resources):
                     # A failed build/capture still needs its actual terminal
                     # observation. Missing ownership/readbacks stay missing;
                     # no SDK confirmation or dependency adoption is attempted.
+                    receipt['native_sdk_tree_ancestor_refusal'] = seed_reserved.ancestor_refusal(run)
                     retirement.recheck()
                     final_status=seed_reserved.publish_refused_terminal(lease,run,receipt,
                         writer_directory=retirement.descriptor,

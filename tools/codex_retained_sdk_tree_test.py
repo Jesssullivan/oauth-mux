@@ -416,6 +416,39 @@ class RetainedTreeProducerModels(unittest.TestCase):
             else: del changed["carrier"][0]["logical_path"]
             with self.subTest(fault=fault), self.assertRaises(ValueError): producer._descriptor(core.encoded(changed), clock)
 
+    def test_actual_materializer_durably_emits_sanitized_ancestor_refusal_without_success(self):
+        import codex_native_retained_sdk_tree_producer as producer
+        import codex_public_sdk_custody as public
+        import guard_native_sdk_tree_reserved as tree_guard
+        from codex_retained_sdk_tree_fixture import TinyCarrier
+        from codex_retained_sdk_tree_admission_fixture import DeclaredTreeFixture
+        with TinyCarrier() as tiny, DeclaredTreeFixture(tiny) as fixture:
+            armed = [False]
+            actual_selected, actual_recipe = public.Directory._selected, producer._recipe
+            def selected(owner, info, mount):
+                return info if armed[0] else actual_selected(owner, info, mount)
+            def recipe(*args, **kwargs):
+                armed[0] = True
+                return actual_recipe(*args, **kwargs)
+            with patch.object(public.Directory, "_selected", selected), \
+                    patch.object(producer, "_recipe", recipe):
+                with self.assertRaisesRegex(ValueError, "current-ancestor-witness"):
+                    producer.materialize(fixture.materialize_args())
+            path = fixture.tree_epoch / "ancestor-refusal.json"
+            raw = path.read_bytes()
+            record = core.decode(raw)
+            self.assertEqual(tree_guard.ancestor_refusal(fixture.tree_epoch), record)
+            self.assertEqual(record["category"], "current-ancestor-witness")
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+            self.assertNotIn(b"synthetic public code input", raw)
+            self.assertNotIn(b"synthetic locked tool closure input", raw)
+            self.assertNotIn(b"/private/token", raw)
+            self.assertNotIn(os.readlink(fixture.runfiles / "code/model_materializer.py").encode(), raw)
+            self.assertNotIn(str(fixture.root).encode(), raw)
+            for name in ("tree", "inventory.json", "receipt.json", "recipe.json", ".sdk-tree-creation-private"):
+                self.assertFalse((fixture.output / name).exists())
+            self.assertFalse((fixture.tree_epoch / "sdk-tree-qualified.json").exists())
+
     def test_actual_materializer_accepts_precreated_empty_bazel_tree_output(self):
         import codex_native_retained_sdk_tree_producer as producer
         from codex_retained_sdk_tree_fixture import TinyCarrier

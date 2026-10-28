@@ -244,6 +244,11 @@ def qualifier_domain(context, clock):
     return Domain(_SEAL, context, clock, "qualify")
 
 
+def ancestor_refusal(error):
+    record = getattr(error, "ancestor_refusal", None)
+    return dict(record) if type(record) is dict else None
+
+
 class Directory:
     """Complete held and independent current nofollow chains, bounded depth64."""
     def __init__(self, path, domain):
@@ -252,7 +257,7 @@ class Directory:
         selected = self._member_path if type(self) is MemberDirectory else _core().absolute(path)
         self.path, self.domain, self.clock = selected, domain, domain.clock
         self.binding = self.path, self.domain, self.clock
-        self.chain, self.pending = [], None
+        self.chain, self.original, self.pending = [], [], None
         try:
             domain.check()
             self.pending = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
@@ -289,7 +294,33 @@ class Directory:
             need(before == info == _core().identity(os.stat(name, dir_fd=parent, follow_symlinks=False)),
                  "directory-open-race")
         self.chain.append((name, self.pending, self._selected(info, mount), mount))
+        self.original.append(info)
         self.pending = None
+
+    def _ancestor_error(self, category, index, name, selected, live, live_mount, old, old_mount, before, after):
+        expected = self.original[index] if index < len(self.original) else selected
+        def mount_record(value):
+            return {"mount_id": value[0], "filesystem": value[1], "flags": value[2],
+                    "readonly": bool(value[2] & os.ST_RDONLY)}
+        def stat_record(value):
+            return dict(zip(("device", "inode", "uid", "gid", "mode", "nlink", "size",
+                             "mtime_ns", "ctime_ns"), value))
+        try:
+            relative = self.path.relative_to(Path.cwd())
+        except ValueError:
+            relative = Path("external") / self.path.name
+        record = {"schema_version": 1, "kind": "omux-public-sdk-ancestor-refusal-v1",
+            "category": category, "role": type(self).__name__, "path": str(relative),
+            "component": name or "", "expected": stat_record(expected),
+            "expected_mount": mount_record(self.chain[index][3]),
+            "current": stat_record(live), "current_mount": mount_record(live_mount),
+            "held": stat_record(old), "held_mount": mount_record(old_mount),
+            "named_before": stat_record(before) if before is not None else None,
+            "named_after": stat_record(after) if after is not None else None}
+        error = ValueError("public-sdk-" + category)
+        error.ancestor_refusal = record
+        error.add_note(_core().encoded(record).decode("ascii"))
+        return error
 
     def check(self):
         self.domain.check()
@@ -310,13 +341,29 @@ class Directory:
                 live, live_mount = _snapshot(pending, self.clock)
                 old, old_mount = _snapshot(held, self.clock)
                 _policy(live, live_mount); _policy(old, old_mount)
-                need(live == old, "current-held-full-nine")
-                need(live_mount == original_mount == old_mount, "current-mount-and-ancestor")
-                need(self._selected(live, live_mount) == selected == self._selected(old, old_mount),
-                     "current-ancestor-witness")
+                try:
+                    need(live == old, "current-held-full-nine")
+                except ValueError as body:
+                    raise self._ancestor_error("current-held-full-nine", index, name, selected,
+                        live, live_mount, old, old_mount, before, None) from body
+                try:
+                    need(live_mount == original_mount == old_mount, "current-mount-and-ancestor")
+                except ValueError as body:
+                    raise self._ancestor_error("current-mount-and-ancestor", index, name, selected,
+                        live, live_mount, old, old_mount, before, None) from body
+                try:
+                    need(self._selected(live, live_mount) == selected == self._selected(old, old_mount),
+                         "current-ancestor-witness")
+                except ValueError as body:
+                    raise self._ancestor_error("current-ancestor-witness", index, name, selected,
+                        live, live_mount, old, old_mount, before, None) from body
                 if index:
                     after = _core().identity(os.stat(name, dir_fd=current, follow_symlinks=False))
-                    need(before == live == after, "current-named-chain-race")
+                    try:
+                        need(before == live == after, "current-named-chain-race")
+                    except ValueError as body:
+                        raise self._ancestor_error("current-named-chain-race", index, name, selected,
+                            live, live_mount, old, old_mount, before, after) from body
                 retired, current, pending = current, pending, None
                 if retired is not None: os.close(retired)
             self.domain.check()

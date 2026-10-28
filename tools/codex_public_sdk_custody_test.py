@@ -124,6 +124,56 @@ class PublicSdkCustodyModels(unittest.TestCase):
                     owner.check()
         finally: owner.close()
 
+    def test_ancestor_mismatch_diagnostic_has_exact_fields_and_no_content(self):
+        owner = public.Directory(self.path, self.domain)
+        held = {row[1] for row in owner.chain}
+        actual_snapshot = public._snapshot
+        def changed(fd, clock):
+            witness, mount = actual_snapshot(fd, clock)
+            if fd not in held: witness[7] += 1
+            return witness, mount
+        try:
+            with patch.object(public, "_snapshot", side_effect=changed):
+                with self.assertRaisesRegex(ValueError, "current-held-full-nine") as caught:
+                    owner.check()
+            record = public.ancestor_refusal(caught.exception)
+            self.assertEqual(record["category"], "current-held-full-nine")
+            self.assertEqual(record["role"], "Directory")
+            self.assertEqual(record["path"], "external/" + self.path.name)
+            self.assertEqual(record["expected"]["inode"], record["current"]["inode"])
+            self.assertNotEqual(record["expected"]["mtime_ns"], record["current"]["mtime_ns"])
+            self.assertEqual(record["held"], record["expected"])
+            self.assertEqual(record["expected_mount"], record["current_mount"])
+            self.assertEqual(record["expected_mount"], record["held_mount"])
+            for name in ("expected", "current", "held"):
+                self.assertEqual(set(record[name]), {"device", "inode", "uid", "gid", "mode",
+                    "nlink", "size", "mtime_ns", "ctime_ns"})
+            for name in ("expected_mount", "current_mount", "held_mount"):
+                self.assertEqual(set(record[name]), {"mount_id", "filesystem", "flags", "readonly"})
+            self.assertNotIn("synthetic declared public SDK input", str(record))
+            self.assertNotIn("/private/token", str(record))
+        finally:
+            owner.close()
+
+    def test_selected_witness_mismatch_has_expected_current_held_and_mount(self):
+        owner = public.Directory(self.path, self.domain)
+        try:
+            name, fd, selected, mount = owner.chain[0]
+            changed = list(selected)
+            changed[1] += 1
+            owner.chain[0] = (name, fd, changed, mount)
+            with self.assertRaisesRegex(ValueError, "current-ancestor-witness") as caught:
+                owner.check()
+            record = public.ancestor_refusal(caught.exception)
+            self.assertEqual(record["category"], "current-ancestor-witness")
+            self.assertEqual(record["expected"], record["current"])
+            self.assertEqual(record["expected"], record["held"])
+            self.assertEqual(record["expected_mount"], record["current_mount"])
+            self.assertEqual(record["expected_mount"], record["held_mount"])
+            self.assertNotIn("synthetic declared public SDK input", str(record))
+        finally:
+            owner.close()
+
     def test_readonly_to_writable_between_kernel_observation_regions_refuses(self):
         fd = os.open(self.leaf, os.O_RDONLY | os.O_NOFOLLOW)
         actual_mount = public._mount

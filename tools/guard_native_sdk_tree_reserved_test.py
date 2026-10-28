@@ -36,7 +36,7 @@ class LeaseBoundaries(unittest.TestCase):
     def test_cache_lineage_is_fresh_without_changing_receipt_family(self):
         selected = tree.policy({'execution': {}})
         self.assertEqual(tree.FAMILY, 'fixed-retained-sdk-tree-dependency-state-v1')
-        self.assertEqual(tree.CACHE_FAMILY, 'fixed-retained-sdk-tree-dependency-state-v4')
+        self.assertEqual(tree.CACHE_FAMILY, 'fixed-retained-sdk-tree-dependency-state-v5')
         self.assertEqual(selected['artifact_family'], tree.CACHE_FAMILY)
         self.assertNotEqual(selected['artifact_family'], tree.FAMILY)
         self.assertEqual(selected['execution']['source_convenience_symlinks'], 'ignore')

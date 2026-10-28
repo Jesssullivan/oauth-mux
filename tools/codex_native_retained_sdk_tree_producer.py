@@ -427,6 +427,33 @@ def _relocate_owned_tree(stage, parent, tree_fd, expected, clock):
         raise
 
 
+def _emit_ancestor_refusal(error, epoch):
+    record = public.ancestor_refusal(error)
+    if record is None:
+        return
+    root = _execution_path(epoch)
+    parent = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        info = os.fstat(parent)
+        core.need(stat.S_ISDIR(info.st_mode) and info.st_uid == os.getuid()
+            and stat.S_IMODE(info.st_mode) == 0o700, "sdk-tree-refusal-parent-custody")
+        fd = os.open("ancestor-refusal.json", os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+            0o600, dir_fd=parent)
+        try:
+            raw = core.encoded(record) + b"\n"
+            view = memoryview(raw)
+            while view:
+                count = os.write(fd, view)
+                core.need(count > 0, "sdk-tree-refusal-write")
+                view = view[count:]
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.fsync(parent)
+    finally:
+        os.close(parent)
+
+
 def materialize(args):
     fields = ("MODE", "ENTRY_NS", "DEADLINE_NS", "EPOCH", "SOURCE_COMMIT", "GRAPH_SHA256", "BOOT_ID")
     context = {name: os.environ.get("OMUX_NATIVE_SDK_TREE_" + name) for name in fields}
@@ -572,6 +599,10 @@ def materialize(args):
         _fence_recipe(descriptor, input_witnesses, clock, sdk_domain=sdk_domain)
         creator.check(); carrier.check(); published.check(); parent.check(); domain.check(); clock.tick()
     except BaseException as error:
+        try:
+            _emit_ancestor_refusal(error, context["EPOCH"])
+        except BaseException as emission:
+            raise error from emission
         try:
             if old_tree_fd is not None: os.close(old_tree_fd)
         except BaseException as cleanup: raise error from core._first_cause(error, cleanup)

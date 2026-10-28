@@ -29,7 +29,7 @@ COHORTS = {PRODUCER: ['test', TARGET], SOURCE_PROFILE: ['test',
 FAMILY = 'fixed-retained-sdk-tree-dependency-state-v1'
 # A fresh dependency lineage leaves earlier unclean failure states untouched.
 # Receipt/evidence grammar stays FAMILY; no prior bytes become SDK authority.
-CACHE_FAMILY = 'fixed-retained-sdk-tree-dependency-state-v4'
+CACHE_FAMILY = 'fixed-retained-sdk-tree-dependency-state-v5'
 LAYOUT = 'tools/codex_native_retained_sdk_tree_materialized/sdk-tree-public'
 MEMORY, TASKS, CPU = kernel.MEMORY, kernel.TASKS, kernel.CPU
 Witness, WorkloadWitness = kernel.Witness, kernel.WorkloadWitness
@@ -192,6 +192,37 @@ def projection(profile,entry,deadline,verified,resident):
         'verified_after_cleanup':verified,'resident':resident,'artifact_family':FAMILY,
         'sdk_execution_qualified':False,'source_qualified':False,'compiler_qualified':False,
         'runtime_qualified':False,'continuity_qualified':False,'live_qualified':False}
+
+
+def ancestor_refusal(run):
+    path = run / 'ancestor-refusal.json'
+    if not path.exists():
+        return None
+    raw = path.read_bytes()
+    require(0 < len(raw) <= 65536)
+    record = json.loads(raw)
+    stat_fields = {'device','inode','uid','gid','mode','nlink','size','mtime_ns','ctime_ns'}
+    mount_fields = {'mount_id','filesystem','flags','readonly'}
+    require(type(record) is dict and set(record) == {'schema_version','kind','category','role','path','component',
+        'expected','expected_mount','current','current_mount','held','held_mount','named_before','named_after'}
+        and record['schema_version'] == 1 and record['kind'] == 'omux-public-sdk-ancestor-refusal-v1'
+        and record['category'] in ('current-held-full-nine','current-mount-and-ancestor',
+            'current-ancestor-witness','current-named-chain-race')
+        and type(record['role']) is str and 0 < len(record['role']) <= 64
+        and type(record['path']) is str and not record['path'].startswith('/')
+        and '..' not in Path(record['path']).parts and type(record['component']) is str
+        and '/' not in record['component'] and len(record['component']) <= 255
+        and all(type(record[name]) is dict and set(record[name]) == stat_fields
+            and all(type(value) is int for value in record[name].values())
+            for name in ('expected','current','held'))
+        and all(type(record[name]) is dict and set(record[name]) == mount_fields
+            and type(record[name]['mount_id']) is int and type(record[name]['filesystem']) is int
+            and type(record[name]['flags']) is int and type(record[name]['readonly']) is bool
+            for name in ('expected_mount','current_mount','held_mount'))
+        and all(record[name] is None or type(record[name]) is dict and set(record[name]) == stat_fields
+            and all(type(value) is int for value in record[name].values())
+            for name in ('named_before','named_after')))
+    return record
 
 
 def publication_record(entry,deadline):
