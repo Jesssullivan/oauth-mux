@@ -29,7 +29,7 @@ COHORTS = {PRODUCER: ['test', TARGET], SOURCE_PROFILE: ['test',
 FAMILY = 'fixed-retained-sdk-tree-dependency-state-v1'
 # A fresh dependency lineage leaves the unclean v1 failure state untouched.
 # Receipt/evidence grammar stays FAMILY; no prior bytes become SDK authority.
-CACHE_FAMILY = 'fixed-retained-sdk-tree-dependency-state-v2'
+CACHE_FAMILY = 'fixed-retained-sdk-tree-dependency-state-v3'
 LAYOUT = 'tools/codex_native_retained_sdk_tree_materialized/sdk-tree-public'
 MEMORY, TASKS, CPU = kernel.MEMORY, kernel.TASKS, kernel.CPU
 Witness, WorkloadWitness = kernel.Witness, kernel.WorkloadWitness

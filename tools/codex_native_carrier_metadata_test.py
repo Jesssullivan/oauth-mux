@@ -1052,5 +1052,37 @@ class CarrierMetadataModels(unittest.TestCase):
         self.assertNotIn("omux-native-carrier-metadata-output-sha256=", text)
 
 
+class ProducerPolicyModels(unittest.TestCase):
+    def receipt(self, runtime):
+        import guard_native_acquisition_inputs_reserved as admission
+        entry = 100 * 10**9
+        deadline = entry + admission.SEAL_GUARD_SECONDS * 10**9
+        resident = {"scope": "sampled-fixed-default-cgroup-kernel-reservation-v1",
+            "kernel_bounds": {"memory.max": "268435456", "memory.swap.max": "0",
+                "pids.max": "32", "cpu.max": "10000 100000"},
+            "observations": 2, "initial_direct_process_count": 1,
+            "initial_direct_processes_retained": True, "outer_pid_namespace_matched": True,
+            "hierarchical_caps": True, "descendant_process_inventory": False,
+            "installation_qualified": False, "health_observed": False,
+            "custody_observed": False, "resident_signalled": False,
+            "whole_host_reservation": False}
+        return {"profile": consumer.SEAL_PROFILE,
+            "native_acquisition_inputs_reservation": admission.projection(
+                consumer.SEAL_PROFILE, entry, deadline, True, resident),
+            "cache_reuse_requested": False, "cache_policy": None, "cache_key": None,
+            "observed_properties": {"RuntimeMaxUSec": runtime,
+                "MemoryMax": "4026531840", "MemorySwapMax": "0", "TasksMax": "480",
+                "PrivateNetwork": "yes", "KillMode": "control-group", "SendSIGKILL": "yes",
+                "OOMPolicy": "kill", "RemainAfterExit": "yes", "CPUQuotaPerSecUSec": "1.9s"}}
+
+    def test_reviewed_seal_runtime_is_accepted_but_larger_runtime_refuses(self):
+        import guard_native_acquisition_inputs_reserved as admission
+        receipt = self.receipt("1h 57s")
+        self.assertEqual(consumer.producer_policy(receipt),
+            receipt["native_acquisition_inputs_reservation"])
+        with self.assertRaises(ValueError):
+            consumer.producer_policy(self.receipt(str(admission.SEAL_GUARD_SECONDS + 1) + "s"))
+
+
 if __name__ == "__main__":
     unittest.main()

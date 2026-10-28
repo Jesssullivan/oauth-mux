@@ -314,7 +314,7 @@ def producer_policy(receipt):
     require(value == expected and receipt["cache_reuse_requested"] is False
         and receipt["cache_policy"] is None and receipt["cache_key"] is None)
     observed = receipt["observed_properties"]
-    protocol.native.phase2_effective_runtime(observed["RuntimeMaxUSec"], 1200)
+    admission.verify_runtime(observed["RuntimeMaxUSec"], admission.SEAL_GUARD_SECONDS)
     require(all(observed.get(name) == setting for name, setting in {
         "MemoryMax": "4026531840", "MemorySwapMax": "0", "TasksMax": "480", "PrivateNetwork": "yes",
         "KillMode": "control-group", "SendSIGKILL": "yes", "OOMPolicy": "kill", "RemainAfterExit": "yes"}.items()))
