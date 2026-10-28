@@ -243,6 +243,26 @@ class SourceCheckoutModels(unittest.TestCase):
             finally:
                 os.chdir(original)
 
+    def test_chmod_between_verification_and_admission_is_refused(self):
+        import execution_guard as guard
+        with tempfile.TemporaryDirectory() as temporary:
+            workspace, runfiles, head, host = self.repository(Path(temporary))
+            verified = (*guard.graph_digest(workspace),
+                {'BUILD.bazel': b'100644', 'tools/execution_guard.py': b'100644', 'tools/role.py': b'100644'})
+            def chmod_after_verification(*unused):
+                (workspace / 'BUILD.bazel').chmod(0o755)
+                return verified
+            original = Path.cwd()
+            try:
+                os.chdir(workspace)
+                with patch.object(guard, '__file__', str(runfiles / 'tools/execution_guard.py')), \
+                        patch.dict(os.environ, {'BUILD_WORKSPACE_DIRECTORY': str(workspace)}), \
+                        patch.object(guard, 'verify_source_provenance', side_effect=chmod_after_verification):
+                    with self.assertRaisesRegex(ValueError, 'source-graph-verification-mismatch'):
+                        guard.admitted_source_graph(host, head, 'false')
+            finally:
+                os.chdir(original)
+
     def test_oversize_head_blob_read_is_bounded(self):
         import execution_guard as guard
         with tempfile.TemporaryDirectory() as temporary:

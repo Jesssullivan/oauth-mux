@@ -3335,6 +3335,17 @@ def head_graph_inputs(host, workspace, source_commit):
     return result
 
 
+def source_mode(info):
+    if not stat.S_ISREG(info.st_mode):
+        raise ValueError('source-graph-mode-state')
+    return b'100755' if info.st_mode & 0o111 else b'100644'
+
+
+def current_graph_modes(workspace, selected):
+    return {relative: source_mode(os.stat(workspace / relative, follow_symlinks=False))
+        for relative in selected}
+
+
 def verify_source_provenance(host, source_commit, source_dirty):
     if not isinstance(source_commit, str) or not re.fullmatch(r'[0-9a-f]{40}', source_commit):
         raise ValueError('source-commit-shape')
@@ -3348,6 +3359,7 @@ def verify_source_provenance(host, source_commit, source_dirty):
     if actual != source_commit:
         raise ValueError('source-head-mismatch')
     verified = graph_digest(workspace)
+    verified = (*verified, current_graph_modes(workspace, verified[1]))
     if source_dirty == 'true':
         return verified
     index = head_graph_inputs(host, workspace, source_commit)
@@ -3361,7 +3373,7 @@ def verify_source_provenance(host, source_commit, source_dirty):
         if total > 64 * 1024 * 1024:
             raise ValueError('source-provenance-read-bound')
         actual, info = source_file(workspace, relative)
-        if actual != expected or bool(info.st_mode & 0o111) != (mode == b'100755'):
+        if actual != expected or source_mode(info) != mode:
             raise ValueError('source-dirty-mismatch')
     return verified
 
@@ -3369,9 +3381,10 @@ def verify_source_provenance(host, source_commit, source_dirty):
 def admitted_source_graph(host, source_commit, source_dirty):
     verified = verify_source_provenance(host, source_commit, source_dirty)
     admitted = graph_digest(Path.cwd())
+    admitted = (*admitted, current_graph_modes(Path.cwd(), admitted[1]))
     if admitted != verified:
         raise ValueError('source-graph-verification-mismatch')
-    return admitted
+    return admitted[:2]
 
 
 def _main(argv, admission_resources, retirement_resources):
