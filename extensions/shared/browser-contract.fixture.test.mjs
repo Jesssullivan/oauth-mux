@@ -59,6 +59,22 @@ test("browser contract fixture refuses undeclared store partition and FPI expans
   }
 });
 
+test("partition keys require absence or one exact object, never null or malformed values", () => {
+  const malformed = [null, "https://fixture.invalid", "", {}, [], 0, { topLevelSite: "https://other.invalid" }, { topLevelSite: fixture.origin, hasCrossSiteAncestor: "false" }];
+  for (const partitionKey of malformed) {
+    assert.throws(() => validateCapsule({ ...capsule, cookies: [{ ...capsule.cookies[0], partitionKey }] }, fixture));
+    assert.throws(() => validateCapsule({ ...capsule, context: { ...capsule.context, partitionKey } }, fixture));
+  }
+  const partitionedAdapter = { ...fixture, browserContext: { partition: "origin", firefoxFirstPartyDomain: "fixture.invalid" } };
+  const context = { storeId: "fixture-store", firstPartyDomain: "fixture.invalid", partitionKey: { topLevelSite: fixture.origin, hasCrossSiteAncestor: false } };
+  const partitioned = { ...capsule, context, cookies: [{ ...capsule.cookies[0], firstPartyDomain: "fixture.invalid", partitionKey: context.partitionKey }] };
+  assert.equal(validateCapsule(partitioned, partitionedAdapter), partitioned);
+  for (const partitionKey of malformed) {
+    assert.throws(() => validateCapsule({ ...partitioned, cookies: [{ ...partitioned.cookies[0], partitionKey }] }, partitionedAdapter));
+    assert.throws(() => validateCapsule({ ...partitioned, context: { ...context, partitionKey } }, partitionedAdapter));
+  }
+});
+
 test("storage-only capsules retain context and count complete serialized size", () => {
   const storageOnly = { ...capsule, cookies: [], storage: [{ origin: fixture.origin, key: "omux_fixture_state", value: "synthetic-storage" }] };
   assert.equal(validateCapsule(storageOnly, fixture).context.storeId, "fixture-store");

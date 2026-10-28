@@ -77,7 +77,7 @@ function validateCookie(cookie, adapter, context) {
   optional(cookie, "firstPartyDomain", value => string(value, 256));
   if (cookie.storeId !== context.storeId || (cookie.firstPartyDomain ?? "") !== (context.firstPartyDomain ?? "")) fail("wrong_cookie_partition");
   if (Object.hasOwn(cookie, "partitionKey") !== Object.hasOwn(context, "partitionKey")) fail("wrong_cookie_partition");
-  if (cookie.partitionKey) {
+  if (Object.hasOwn(cookie, "partitionKey")) {
     fields(cookie.partitionKey, ["topLevelSite", "hasCrossSiteAncestor"], ["topLevelSite"]);
     optional(cookie.partitionKey, "hasCrossSiteAncestor", boolean);
     if (cookie.partitionKey.topLevelSite !== context.partitionKey.topLevelSite || (cookie.partitionKey.hasCrossSiteAncestor ?? null) !== (context.partitionKey.hasCrossSiteAncestor ?? null)) fail("wrong_cookie_partition");

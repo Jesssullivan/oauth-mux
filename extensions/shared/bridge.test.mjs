@@ -140,7 +140,7 @@ test("secret payload limits count UTF-8 bytes rather than characters", () => {
 
 test("unpartitioned acquisition queries only declared cookies and filters unrelated contexts", async () => {
   const good = cookie();
-  const values = [good, cookie({ name: "other" }), cookie({ storeId: "other-container" }), cookie({ path: "/private" }), cookie({ expirationDate: 999 }), cookie({ partitionKey: { topLevelSite: "https://other.invalid" } }), cookie({ firstPartyDomain: "other.invalid" })];
+  const values = [good, cookie({ name: "other" }), cookie({ storeId: "other-container" }), cookie({ path: "/private" }), cookie({ expirationDate: 999 }), cookie({ partitionKey: null }), cookie({ partitionKey: "" }), cookie({ partitionKey: "https://fixture.invalid" }), cookie({ partitionKey: {} }), cookie({ partitionKey: { topLevelSite: "https://other.invalid" } }), cookie({ firstPartyDomain: "other.invalid" })];
   const queries = [];
   const captured = await acquireGrant({ adapter, storeId: "container-4", now: () => 1000.4, cookies: { async getAll(query) { queries.push(query); return values; } }, readStorage: async () => [{ origin: adapter.origin, key: "omux_fixture_state", value: "fixture" }] });
   assert.deepEqual(queries, [{ url: "https://fixture.invalid/", name: "omux_fixture_session", storeId: "container-4" }]);
@@ -157,10 +157,18 @@ test("partitioned Firefox acquisition explicitly supplies adapter-declared parti
   const captured = await acquireGrant({ adapter: partitionedAdapter, storeId: "container-4", browserKind: "firefox", now: () => 1000, readStorage: async () => [], cookies: { async getAll(query) {
     assert.deepEqual(query, { url: "https://fixture.invalid/", name: "omux_fixture_session", storeId: "container-4", partitionKey: { topLevelSite: adapter.origin }, firstPartyDomain: "fixture.invalid" });
     queried = true;
-    return query.partitionKey?.topLevelSite === good.partitionKey.topLevelSite && query.firstPartyDomain === good.firstPartyDomain ? [good] : [];
+    return [good,
+      cookie({ partitionKey: null, firstPartyDomain: "fixture.invalid" }),
+      cookie({ partitionKey: "", firstPartyDomain: "fixture.invalid" }),
+      cookie({ partitionKey: "https://fixture.invalid", firstPartyDomain: "fixture.invalid" }),
+      cookie({ partitionKey: {}, firstPartyDomain: "fixture.invalid" }),
+      cookie({ firstPartyDomain: "fixture.invalid" })];
   } } });
   assert.equal(queried, true);
   assert.deepEqual(captured.cookies, [good]);
+  await assert.rejects(acquireGrant({ adapter: partitionedAdapter, storeId: "container-4", browserKind: "firefox", now: () => 1000, readStorage: async () => [], cookies: { async getAll() {
+    return [cookie({ partitionKey: { topLevelSite: adapter.origin, hasCrossSiteAncestor: "false" }, firstPartyDomain: "fixture.invalid" })];
+  } } }));
 });
 
 test("session cookies preserve unknown expiry without fabricating validity", async () => {
@@ -286,6 +294,9 @@ test("cookie event projection never reads the secret value, including blocked pr
   const eventCookie = cookie();
   Object.defineProperty(eventCookie, "value", { get() { throw new Error("cookie event secret must not be read"); } });
   assert.deepEqual(projectCookieChange({ removed: false, cookie: eventCookie }, fixtureOptions), { adapter: "fixture", storeId: "container-4", removed: false });
+  for (const partitionKey of [null, "", "https://fixture.invalid", {}, { topLevelSite: fixture.origin }]) {
+    assert.equal(projectCookieChange({ removed: false, cookie: cookie({ partitionKey }) }, fixtureOptions), null);
+  }
   assert.equal(projectCookieChange({ removed: false, cookie: eventCookie }), null);
   const mock = browserMock();
   await mock.service.command({ command: "connect", adapter: "fixture" });

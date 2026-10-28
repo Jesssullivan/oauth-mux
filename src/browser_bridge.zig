@@ -687,6 +687,48 @@ test "capsule cannot expand audience, cookie, partition, storage or renewal auth
     try alteredImportError("\"context\":{\"storeId\":\"firefox-container-1\"},", "", error.InvalidRequest);
 }
 
+test "partition keys require absence or one exact object across native validation" {
+    const allocator = std.testing.allocator;
+    const malformed = [_][]const u8{ "null", "\"https://fixture.invalid\"", "\"\"", "{}", "[]", "0", "{\"topLevelSite\":\"https://other.invalid\"}", "{\"topLevelSite\":\"https://fixture.invalid\",\"hasCrossSiteAncestor\":\"false\"}" };
+    for (malformed) |partition| {
+        const cookie_replacement = try std.fmt.allocPrint(allocator, "\"expirationDate\":2000,\"partitionKey\":{s}", .{partition});
+        defer allocator.free(cookie_replacement);
+        try alteredImportError("\"expirationDate\":2000", cookie_replacement, error.InvalidCookieScope);
+        const context_replacement = try std.fmt.allocPrint(allocator, "\"context\":{{\"storeId\":\"firefox-container-1\",\"partitionKey\":{s}}}", .{partition});
+        defer allocator.free(context_replacement);
+        try alteredImportError("\"context\":{\"storeId\":\"firefox-container-1\"}", context_replacement, error.InvalidCookieScope);
+    }
+
+    var declaration = policy(.fixture);
+    declaration.partition = .origin;
+    declaration.firefox_first_party_domain = "fixture.invalid";
+    var arena: std.heap.ArenaAllocator = .init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const context_text = "{\"storeId\":\"firefox-container-1\",\"firstPartyDomain\":\"fixture.invalid\",\"partitionKey\":{\"topLevelSite\":\"https://fixture.invalid\",\"hasCrossSiteAncestor\":false}}";
+    var context_json = try std.json.parseFromSlice(std.json.Value, a, context_text, .{});
+    defer context_json.deinit();
+    const context = try verifyBrowserContext(context_json.value, declaration);
+    const valid_cookie = "{\"name\":\"omux_fixture_session\",\"value\":\"fake\",\"domain\":\"fixture.invalid\",\"path\":\"/\",\"secure\":true,\"httpOnly\":true,\"hostOnly\":true,\"session\":false,\"sameSite\":\"strict\",\"storeId\":\"firefox-container-1\",\"expirationDate\":2000,\"firstPartyDomain\":\"fixture.invalid\",\"partitionKey\":{\"topLevelSite\":\"https://fixture.invalid\",\"hasCrossSiteAncestor\":false}}";
+    var valid_json = try std.json.parseFromSlice(std.json.Value, a, valid_cookie, .{});
+    defer valid_json.deinit();
+    try verifyCookie(valid_json.value, declaration, context, 1500);
+    for (malformed) |partition| {
+        const context_invalid = try std.fmt.allocPrint(a, "{{\"storeId\":\"firefox-container-1\",\"firstPartyDomain\":\"fixture.invalid\",\"partitionKey\":{s}}}", .{partition});
+        var context_value = try std.json.parseFromSlice(std.json.Value, a, context_invalid, .{});
+        defer context_value.deinit();
+        if (verifyBrowserContext(context_value.value, declaration)) |_| {
+            return error.ExpectedProtocolRefusal;
+        } else |_| {}
+        const cookie_invalid = try std.fmt.allocPrint(a, "{{\"name\":\"omux_fixture_session\",\"value\":\"fake\",\"domain\":\"fixture.invalid\",\"path\":\"/\",\"secure\":true,\"httpOnly\":true,\"hostOnly\":true,\"session\":false,\"sameSite\":\"strict\",\"storeId\":\"firefox-container-1\",\"expirationDate\":2000,\"firstPartyDomain\":\"fixture.invalid\",\"partitionKey\":{s}}}", .{partition});
+        var cookie_value = try std.json.parseFromSlice(std.json.Value, a, cookie_invalid, .{});
+        defer cookie_value.deinit();
+        if (verifyCookie(cookie_value.value, declaration, context, 1500)) |_| {
+            return error.ExpectedProtocolRefusal;
+        } else |_| {}
+    }
+}
+
 test "generic observations have bounded units, finite values and freshness" {
     const accepted = "{\"version\":1,\"id\":\"r\",\"method\":\"browser.observation\",\"params\":{\"provenance\":{\"channel\":\"release\",\"browser\":\"firefox\",\"extensionId\":\"omux@xoxd.ai\"},\"sourceId\":\"s\",\"adapter\":\"fixture\",\"origin\":\"https://fixture.invalid\",\"observation\":{\"resource\":\"uploads\",\"unit\":\"bytes\",\"value\":100,\"limit\":200,\"observedAt\":1000,\"expiresAt\":2000}}}";
     var parsed = try decodeRequest(std.testing.allocator, accepted, true, 1500);

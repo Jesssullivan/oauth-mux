@@ -8,8 +8,8 @@ export function projectCookieChange(changeInfo, { allowFixture = false } = {}) {
   if (!cookie || typeof changeInfo.removed !== "boolean" || typeof cookie.storeId !== "string" || !cookie.storeId || cookie.storeId.length > 128) return null;
   const adapter = enabled.find(candidate => candidate.cookies.some(rule => rule.name === cookie.name && rule.domain === cookie.domain && rule.path === cookie.path && rule.hostOnly === cookie.hostOnly));
   if (!adapter) return null;
-  if (adapter.browserContext.partition === "unpartitioned" && cookie.partitionKey) return null;
-  if (adapter.browserContext.partition === "origin" && cookie.partitionKey?.topLevelSite !== adapter.origin) return null;
+  if (adapter.browserContext.partition === "unpartitioned" && Object.hasOwn(cookie, "partitionKey")) return null;
+  if (adapter.browserContext.partition === "origin" && (!Object.hasOwn(cookie, "partitionKey") || cookie.partitionKey?.topLevelSite !== adapter.origin)) return null;
   if ((cookie.firstPartyDomain ?? "") !== adapter.browserContext.firefoxFirstPartyDomain) return null;
   // Deliberately do not touch cookie.value, even when deciding to reject work.
   return { adapter: adapter.id, storeId: cookie.storeId, removed: changeInfo.removed };
@@ -30,15 +30,15 @@ export async function acquireGrant({ adapter, storeId, cookies, readStorage, now
     const values = await cookies.getAll(query);
     for (const cookie of values) {
       if (cookie.name !== rule.name || cookie.domain !== rule.domain || cookie.path !== rule.path || cookie.hostOnly !== rule.hostOnly || cookie.storeId !== storeId) continue;
-      if (adapter.browserContext.partition === "unpartitioned" && cookie.partitionKey) continue;
-      if (adapter.browserContext.partition === "origin" && cookie.partitionKey?.topLevelSite !== adapter.origin) continue;
+      if (adapter.browserContext.partition === "unpartitioned" && Object.hasOwn(cookie, "partitionKey")) continue;
+      if (adapter.browserContext.partition === "origin" && (!Object.hasOwn(cookie, "partitionKey") || cookie.partitionKey?.topLevelSite !== adapter.origin)) continue;
       if ((cookie.firstPartyDomain ?? "") !== adapter.browserContext.firefoxFirstPartyDomain) continue;
       if (!cookie.session && cookie.expirationDate <= capturedAt) continue;
       const exported = {};
       for (const key of ["name", "value", "domain", "path", "secure", "httpOnly", "hostOnly", "session", "sameSite", "storeId", "expirationDate", "firstPartyDomain"]) {
         if (Object.hasOwn(cookie, key)) exported[key] = cookie[key];
       }
-      if (cookie.partitionKey) {
+      if (Object.hasOwn(cookie, "partitionKey")) {
         exported.partitionKey = { topLevelSite: cookie.partitionKey.topLevelSite };
         if (Object.hasOwn(cookie.partitionKey, "hasCrossSiteAncestor")) exported.partitionKey.hasCrossSiteAncestor = cookie.partitionKey.hasCrossSiteAncestor;
       }
