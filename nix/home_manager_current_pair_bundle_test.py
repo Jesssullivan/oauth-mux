@@ -220,8 +220,8 @@ class PairTests(unittest.TestCase):
             'source_commit':'c'*40,'source_dirty':'false','graph_sha256':'d'*64,'verb':'test',
             'targets':[pair.source_pack.TARGET],'test_evidence':{'state':'preserved','sha256':pair.sha(evidence)},
             'output_base':parent+'/output-base','epoch_start_ns':123,'cache_reuse_requested':False,
-            'cache_policy':None,'cache_key':None,'coordination_directory':'/declared/home-manager-state',
-            'coordination_lock':'/declared/home-manager-state/execution.lock','limits':caps,
+            'cache_policy':None,'cache_key':None,'coordination_directory':'/declared/coordination',
+            'coordination_lock':'/declared/coordination/execution.lock','limits':caps,
             'observed_properties':{**caps,'PrivateNetwork':'no','PrivateUsers':'no','NoNewPrivileges':'yes',
                 'ProtectControlGroups':'yes','RestrictSUIDSGID':'yes','User':str(os.getuid()),'Group':str(os.getgid())}}
         if mutate_outer is not None:mutate_outer(outer)
@@ -316,6 +316,9 @@ class PairTests(unittest.TestCase):
             lambda v:v.update(profile=pair.current.admission.PAIR),
             lambda v:v['cleanup'].update(ownership='unproved'),
             lambda v:v['observed_properties'].update(TasksMax='513'),
+            lambda v:v.update(coordination_directory='/declared/home-manager-state'),
+            lambda v:v.update(coordination_lock='/declared/other/execution.lock'),
+            lambda v:v.update(coordination_directory='/declared/coordination/../coordination'),
             lambda v:v.update(cache_reuse_requested=True)]
         for change in changes:
             root,layout,_,_=self.packed_fixture(mutate_outer=change)

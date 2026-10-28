@@ -165,8 +165,8 @@ class PackedSources:
             and outer['graph_sha256']==p['graph_sha256'] and outer['verb']=='test'
             and outer['targets']==[source_pack.TARGET] and outer['test_evidence']['state']=='preserved'
             and outer['output_base']==str(Path(p['receipt']).parent/'output-base')
-            and outer['coordination_directory']==str(Path(p['receipt']).parent.parent)
-            and outer['coordination_lock']==str(Path(p['receipt']).parent.parent/'execution.lock')
+            and outer['coordination_directory']==acquired.physical_path(outer['coordination_directory'])
+            and outer['coordination_lock']==str(Path(outer['coordination_directory'])/'execution.lock')
             and outer['cache_reuse_requested'] is False and outer['cache_policy'] is None
             and outer['cache_key'] is None,'current-pair-source-producer-terminal')
         caps={'MemoryMax':'4294967296','MemorySwapMax':'0','TasksMax':'512','CPUQuotaPerSecUSec':'2s',
