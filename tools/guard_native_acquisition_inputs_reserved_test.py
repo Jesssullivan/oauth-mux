@@ -271,8 +271,6 @@ class AdmissionModels(unittest.TestCase):
                 with self.assertRaises(ValueError): source.remaining(entry,deadline,cleanup=True,profile=profile)
 
     def test_shared_kernel_caps_and_projection_never_invent_input_or_sdk_proof(self):
-        self.assertTrue(issubclass(source.Witness,kernel.Witness))
-        self.assertTrue(issubclass(source.WorkloadWitness,kernel.WorkloadWitness))
         for name in ("monitor","cleanup_retained","release_worker"):
             self.assertIs(getattr(source,name),getattr(kernel,name))
         caps=source.properties(guard.PROPERTIES)
@@ -393,6 +391,11 @@ class AdmissionModels(unittest.TestCase):
                 with self.subTest(profile=profile, seconds=seconds):
                     reservation = source.Witness(entry, deadline, profile=profile)
                     worker = source.WorkloadWitness(profile, entry, deadline, pin, actual, 4242, 777)
+                    self.assertIs(type(reservation), kernel.Witness)
+                    self.assertIs(type(worker), kernel.WorkloadWitness)
+                    iteration = Mock()
+                    self.assertEqual(source.monitor(profile, worker, Mock(), 0, iteration), 124)
+                    iteration.assert_not_called()
                     self.assertEqual(reservation.entry, entry)
                     self.assertEqual(worker.deadline, deadline)
                     if profile == source.SDK_CARRIER_SEAL:
@@ -403,7 +406,7 @@ class AdmissionModels(unittest.TestCase):
                             with self.assertRaises(ValueError): reservation.remaining()
                             with self.assertRaises(ValueError): worker.remaining()
                     reservation.close()
-                    worker.close()
+                    self.assertTrue(source.release_worker(worker))
             for profile, seconds in ((source.SDK_CARRIER_SEAL, 1200),
                                      (source.SDK_CARRIER_METADATA, 3660)):
                 with self.subTest(refused_profile=profile, seconds=seconds):

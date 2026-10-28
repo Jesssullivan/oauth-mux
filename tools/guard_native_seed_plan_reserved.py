@@ -210,10 +210,13 @@ def open_chain(path):
 class Witness:
     """Freeze named kernel object/initial direct processes, not installed software."""
     def remaining(self, *, cleanup=False):
+        if getattr(self, "remaining_fn", None) is not None:
+            return self.remaining_fn(cleanup=cleanup)
         return remaining(self.entry,self.deadline,cleanup=cleanup)
 
-    def __init__(self, entry, deadline):
+    def __init__(self, entry, deadline, *, remaining_fn=None):
         self.entry,self.deadline = entry,deadline
+        self.remaining_fn = remaining_fn
         self.resources,self.processes,self.bounds,self.samples = [],[],None,0
         self.directory,self.chain = None,[]
         self.path = cgroup_path(os.getuid())
@@ -310,13 +313,16 @@ class WorkloadWitness:
     memory, tasks, cpu = MEMORY, TASKS, CPU
 
     def remaining(self, *, cleanup=False):
+        if getattr(self, "remaining_fn", None) is not None:
+            return self.remaining_fn(cleanup=cleanup)
         return remaining(self.entry,self.deadline,cleanup=cleanup)
 
     def admitted_profile(self, profile):
         return profile in WORKLOAD_PROFILES
 
-    def __init__(self, profile, entry, deadline, pin, actual, original_pid, original_ticks):
+    def __init__(self, profile, entry, deadline, pin, actual, original_pid, original_ticks, *, remaining_fn=None):
         self.entry,self.deadline = entry,deadline
+        self.remaining_fn = remaining_fn
         self.resources,self.chain,self.directory = [],[],None
         self.pin,self.bounds = pin,None
         self.proc_exit_pending = False
