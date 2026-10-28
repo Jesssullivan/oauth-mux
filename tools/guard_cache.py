@@ -39,9 +39,12 @@ def graph_digest(repository):
         # Root .direnv is operator shell state, never a declared repository
         # graph input. Nested directories with this name are not exempted.
         excluded = {'.git'} | ({'.direnv'} if Path(directory) == repository else set())
-        if any((Path(directory) / name).is_symlink() for name in subdirs
-               if name not in excluded and not (Path(directory) == repository and name in output_links)):
-            raise ValueError('external symlink directories cannot establish a complete graph binding')
+        symlink_directories = [name for name in subdirs
+            if name not in excluded and not (Path(directory) == repository and name in output_links)
+            and (Path(directory) / name).is_symlink()]
+        if symlink_directories:
+            raise ValueError('external symlink directories cannot establish a complete graph binding: ' +
+                (Path(directory) / symlink_directories[0]).relative_to(repository).as_posix())
         subdirs[:] = sorted(name for name in subdirs if name not in excluded
                             and not (Path(directory) / name).is_symlink())
         for name in sorted(files):
@@ -51,7 +54,7 @@ def graph_digest(repository):
                     or (relative.parts[0] == 'tools' and path.suffix in
                         ('.py', '.json', '.patch', '.zig', '.h'))):
                 if path.is_symlink():
-                    raise ValueError('graph inputs must not be mutable external symlinks')
+                    raise ValueError('graph inputs must not be mutable external symlinks: ' + relative.as_posix())
                 selected.append(relative.as_posix())
                 path_bytes += len(relative.as_posix().encode())
                 if len(selected) > 4096 or len(str(relative)) > 4096 or path_bytes > 128 * 1024:

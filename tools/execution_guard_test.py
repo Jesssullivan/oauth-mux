@@ -80,6 +80,30 @@ class RetainedSDKTerminalWrapperModels(unittest.TestCase):
             self.assertIs(found.exception,primary);self.assertIsNone(found.exception.__cause__)
 
 
+class SourceCheckoutModels(unittest.TestCase):
+    def test_bazel_runfiles_root_returns_to_source_before_graph_admission(self):
+        import execution_guard as guard
+        with tempfile.TemporaryDirectory() as temporary:
+            state = Path(temporary)
+            workspace = state / 'workspace'
+            runfiles = state / 'runfiles'
+            (workspace / 'tools').mkdir(parents=True)
+            (runfiles / 'tools').mkdir(parents=True)
+            (workspace / 'BUILD.bazel').write_text('graph')
+            (workspace / 'tools' / 'role.py').write_text('declared tool source')
+            (runfiles / 'BUILD.bazel').symlink_to(workspace / 'BUILD.bazel')
+            (runfiles / 'tools' / 'role.py').symlink_to(workspace / 'tools' / 'role.py')
+            original = Path.cwd()
+            try:
+                os.chdir(runfiles)
+                with patch.dict(os.environ, {'BUILD_WORKSPACE_DIRECTORY': str(workspace)}):
+                    guard.use_source_checkout()
+                    self.assertEqual(Path.cwd(), workspace)
+                    self.assertEqual(guard.graph_digest(workspace)[1], ['BUILD.bazel', 'tools/role.py'])
+            finally:
+                os.chdir(original)
+
+
 class HomeManagerOwnedRequestModels(unittest.TestCase):
     def test_only_exact_existing_system_dependency_vector_has_owned_retention(self):
         import execution_guard as guard

@@ -3266,8 +3266,15 @@ def site_development_artifact_request(args, arguments):
         args.site_development_artifact_selection, args.site_development_artifact_selection_sha256)
 
 
+def use_source_checkout():
+    workspace = os.environ.get('BUILD_WORKSPACE_DIRECTORY')
+    if workspace:
+        os.chdir(Path(workspace).resolve(strict=True))
+
+
 def _main(argv, admission_resources, retirement_resources):
     global _SDK_TERMINAL_LEASE
+    use_source_checkout()
     # Delivery's one deadline begins before parsing/tool validation/bootstrap.
     # Other profiles keep their existing deadlines and execution behavior.
     delivery_entry_monotonic_ns = time.monotonic_ns()

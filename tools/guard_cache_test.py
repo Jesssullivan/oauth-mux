@@ -122,8 +122,35 @@ class CacheTest(unittest.TestCase):
             root = Path(directory)
             (root / 'BUILD.bazel').write_text('graph')
             (root / 'external-graph').symlink_to(external, target_is_directory=True)
-            with self.assertRaises(ValueError):
+            with self.assertRaises(ValueError) as caught:
                 graph_digest(root)
+            self.assertEqual(str(caught.exception),
+                'external symlink directories cannot establish a complete graph binding: external-graph')
+            self.assertNotIn(str(external), str(caught.exception))
+
+    def test_root_output_links_are_excluded_without_following_them(self):
+        with tempfile.TemporaryDirectory() as directory, tempfile.TemporaryDirectory() as external:
+            root = Path(directory)
+            (root / 'BUILD.bazel').write_text('graph')
+            before = graph_digest(root)
+            for name in ('bazel-bin', 'bazel-out', 'bazel-testlogs', 'bazel-' + root.name):
+                (root / name).symlink_to(external, target_is_directory=True)
+            self.assertEqual(before, graph_digest(root))
+
+    def test_selected_graph_symlink_reports_only_repo_relative_path(self):
+        with tempfile.TemporaryDirectory() as directory, tempfile.TemporaryDirectory() as external:
+            root = Path(directory)
+            (root / 'BUILD.bazel').write_text('graph')
+            (root / 'tools').mkdir()
+            target = Path(external) / 'mutable.py'
+            target.write_text('unselected external bytes')
+            (root / 'tools' / 'mutable.py').symlink_to(target)
+            with self.assertRaises(ValueError) as caught:
+                graph_digest(root)
+            self.assertEqual(str(caught.exception),
+                'graph inputs must not be mutable external symlinks: tools/mutable.py')
+            self.assertNotIn(str(external), str(caught.exception))
+            self.assertNotIn('unselected external bytes', str(caught.exception))
 
     def test_only_root_direnv_operator_state_is_excluded(self):
         with tempfile.TemporaryDirectory() as directory, tempfile.TemporaryDirectory() as external:
