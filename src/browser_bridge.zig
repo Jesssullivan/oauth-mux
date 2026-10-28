@@ -232,6 +232,15 @@ fn verifyBrowserContext(value: std.json.Value, declaration: Policy) Error!Browse
     return result;
 }
 
+pub fn contextEqual(a: BrowserContext, b: BrowserContext) bool {
+    if (!std.mem.eql(u8, a.store_id, b.store_id) or !std.mem.eql(u8, a.first_party_domain, b.first_party_domain) or (a.partition_key == null) != (b.partition_key == null)) return false;
+    if (a.partition_key) |first| {
+        const second = b.partition_key.?;
+        return std.mem.eql(u8, first.top_level_site, second.top_level_site) and first.has_cross_site_ancestor == second.has_cross_site_ancestor;
+    }
+    return true;
+}
+
 fn verifyCookie(cookie: std.json.Value, declaration: Policy, context: BrowserContext, now_unix: i64) Error!void {
     try fields(cookie, &.{ "name", "value", "domain", "path", "secure", "httpOnly", "hostOnly", "session", "sameSite", "storeId" }, &.{ "expirationDate", "partitionKey", "firstPartyDomain" });
     const name = try string(try member(cookie, "name"));
@@ -314,14 +323,14 @@ pub fn validateIngress(value: std.json.Value, allow_fixture: bool) Error!Validat
         .reconcile, .disconnect => &.{},
     };
     const optional: []const []const u8 = switch (method) {
-        .connect => &.{ "operationId", "expectedRevision", "context" },
+        .connect => &.{ "operationId", "expectedRevision" },
         .connect_outcome => &.{ "operationId", "expectedRevision" },
         .disconnect => &.{ "expectedGeneration", "operationId", "expectedRevision" },
         .health => unreachable,
         .import_grant, .observation => extras,
         .reconcile => &.{},
     };
-    try fields(params, &.{ "sourceId", "adapter", "origin", "provenance" }, optional);
+    try fields(params, &.{ "sourceId", "adapter", "origin", "context", "provenance" }, optional);
     // Method-specific extras are required, not merely permitted.
     for (extras) |extra| _ = try member(params, extra);
     const source_id = try identifier(try member(params, "sourceId"), 128);
@@ -336,7 +345,7 @@ pub fn validateIngress(value: std.json.Value, allow_fixture: bool) Error!Validat
     if ((method == .connect or method == .disconnect) and (operation_id == null) != (expected_revision == null)) return error.InvalidRequest;
     if (method == .disconnect and operation_id != null and expected_generation == null) return error.InvalidRequest;
     if (expected_generation != null and expected_generation.? == 0) return error.InvalidRequest;
-    return .{ .id = id, .method = method, .adapter = adapter, .source_id = source_id, .origin = origin, .provenance = try validateProvenance(try member(params, "provenance")), .operation_id = operation_id, .expected_revision = expected_revision, .expected_generation = expected_generation, .source_context = if (method == .connect) if (params.object.get("context")) |context| try verifyBrowserContext(context, policy(adapter)) else null else null };
+    return .{ .id = id, .method = method, .adapter = adapter, .source_id = source_id, .origin = origin, .provenance = try validateProvenance(try member(params, "provenance")), .operation_id = operation_id, .expected_revision = expected_revision, .expected_generation = expected_generation, .source_context = try verifyBrowserContext(try member(params, "context"), policy(adapter)) };
 }
 
 pub fn validateRequest(value: std.json.Value, allow_fixture: bool, now_unix: i64) Error!Validated {
@@ -370,6 +379,7 @@ pub fn validateRequest(value: std.json.Value, allow_fixture: bool, now_unix: i64
             if (cookies != .array or storage != .array or cookies.array.items.len > max_cookies or storage.array.items.len > max_storage_entries) return error.InvalidCapsule;
             if (cookies.array.items.len == 0 and storage.array.items.len == 0) return error.InvalidCapsule;
             validated.capsule_context = try verifyBrowserContext(try member(capsule, "context"), declaration);
+            if (!contextEqual(validated.source_context.?, validated.capsule_context.?)) return error.InvalidCookieScope;
             for (cookies.array.items) |cookie| {
                 try verifyCookie(cookie, declaration, validated.capsule_context.?, now_unix);
                 if (cookie.object.get("expirationDate")) |expiry| {
@@ -556,10 +566,10 @@ pub fn encodeFrame(allocator: std.mem.Allocator, payload: []const u8) ![]u8 {
 }
 
 const fixture_connect =
-    \\{"version":1,"id":"r1","method":"browser.connect","params":{"sourceId":"source-1","adapter":"fixture","origin":"https://fixture.invalid","provenance":{"channel":"release","browser":"firefox","extensionId":"omux@xoxd.ai"}}}
+    \\{"version":1,"id":"r1","method":"browser.connect","params":{"sourceId":"source-1","adapter":"fixture","origin":"https://fixture.invalid","context":{"storeId":"firefox-container-1"},"provenance":{"channel":"release","browser":"firefox","extensionId":"omux@xoxd.ai"}}}
 ;
 const fixture_import =
-    \\{"version":1,"id":"r2","method":"browser.importGrant","params":{"provenance":{"channel":"release","browser":"firefox","extensionId":"omux@xoxd.ai"},"sourceId":"source-1","adapter":"fixture","origin":"https://fixture.invalid","capsule":{"kind":"browser_session","purpose":"identity_observation","audience":"https://fixture.invalid","renewalAuthority":"external","browserBound":false,"capturedAt":1000,"expiresAt":2000,"context":{"storeId":"firefox-container-1"},"cookies":[{"name":"omux_fixture_session","value":"fake-fixture-value","domain":"fixture.invalid","path":"/","secure":true,"httpOnly":true,"hostOnly":true,"session":false,"sameSite":"strict","storeId":"firefox-container-1","expirationDate":2000}],"storage":[]}}}
+    \\{"version":1,"id":"r2","method":"browser.importGrant","params":{"provenance":{"channel":"release","browser":"firefox","extensionId":"omux@xoxd.ai"},"sourceId":"source-1","adapter":"fixture","origin":"https://fixture.invalid","context":{"storeId":"firefox-container-1"},"capsule":{"kind":"browser_session","purpose":"identity_observation","audience":"https://fixture.invalid","renewalAuthority":"external","browserBound":false,"capturedAt":1000,"expiresAt":2000,"context":{"storeId":"firefox-container-1"},"cookies":[{"name":"omux_fixture_session","value":"fake-fixture-value","domain":"fixture.invalid","path":"/","secure":true,"httpOnly":true,"hostOnly":true,"session":false,"sameSite":"strict","storeId":"firefox-container-1","expirationDate":2000}],"storage":[]}}}
 ;
 
 test "provider declarations fix identity authority and keep production acquisition disabled" {
@@ -581,7 +591,7 @@ test "provider declarations fix identity authority and keep production acquisiti
 }
 
 test "native outcome query and mutation intent preserve exact authority numbers and reject extra acquisition fields" {
-    const query = "{\"version\":1,\"id\":\"query\",\"method\":\"browser.connectOutcome\",\"params\":{\"sourceId\":\"source\",\"adapter\":\"codex\",\"origin\":\"https://chatgpt.com\",\"provenance\":{\"browser\":\"chromium\",\"extensionId\":\"extension\",\"channel\":\"release\"},\"operationId\":\"original-operation\",\"expectedRevision\":\"18446744073709551615\"}}";
+    const query = "{\"version\":1,\"id\":\"query\",\"method\":\"browser.connectOutcome\",\"params\":{\"sourceId\":\"source\",\"adapter\":\"codex\",\"origin\":\"https://chatgpt.com\",\"context\":{\"storeId\":\"source-store\"},\"provenance\":{\"browser\":\"chromium\",\"extensionId\":\"extension\",\"channel\":\"release\"},\"operationId\":\"original-operation\",\"expectedRevision\":\"18446744073709551615\"}}";
     var decoded = try decodeRequest(std.testing.allocator, query, false, 1000);
     defer decoded.deinit();
     try std.testing.expectEqual(Method.connect_outcome, decoded.validated.method);
@@ -650,9 +660,9 @@ test "capsules retain isolated cookie metadata and external renewal authority" {
 test "origin, caller identity, arbitrary methods, duplicate fields and unknown fields are rejected" {
     const requests = [_][]const u8{
         "{\"version\":1,\"id\":\"r1\",\"method\":\"browser.exec\",\"params\":{}}",
-        "{\"version\":1,\"id\":\"r1\",\"method\":\"browser.reconcile\",\"params\":{\"provenance\":{\"channel\":\"release\",\"browser\":\"firefox\",\"extensionId\":\"omux@xoxd.ai\"},\"sourceId\":\"s\",\"adapter\":\"github\",\"origin\":\"https://evil.invalid\"}}",
-        "{\"version\":1,\"id\":\"r1\",\"method\":\"browser.reconcile\",\"params\":{\"provenance\":{\"channel\":\"release\",\"browser\":\"firefox\",\"extensionId\":\"omux@xoxd.ai\"},\"sourceId\":\"s\",\"adapter\":\"github\",\"origin\":\"https://github.com\",\"identity\":\"forged\"}}",
-        "{\"version\":1,\"id\":\"r1\",\"method\":\"browser.reconcile\",\"params\":{\"provenance\":{\"channel\":\"release\",\"browser\":\"firefox\",\"extensionId\":\"omux@xoxd.ai\"},\"sourceId\":\"../source\",\"adapter\":\"github\",\"origin\":\"https://github.com\"}}",
+        "{\"version\":1,\"id\":\"r1\",\"method\":\"browser.reconcile\",\"params\":{\"provenance\":{\"channel\":\"release\",\"browser\":\"firefox\",\"extensionId\":\"omux@xoxd.ai\"},\"sourceId\":\"s\",\"adapter\":\"github\",\"origin\":\"https://evil.invalid\",\"context\":{\"storeId\":\"store\"}}}",
+        "{\"version\":1,\"id\":\"r1\",\"method\":\"browser.reconcile\",\"params\":{\"provenance\":{\"channel\":\"release\",\"browser\":\"firefox\",\"extensionId\":\"omux@xoxd.ai\"},\"sourceId\":\"s\",\"adapter\":\"github\",\"origin\":\"https://github.com\",\"context\":{\"storeId\":\"store\"},\"identity\":\"forged\"}}",
+        "{\"version\":1,\"id\":\"r1\",\"method\":\"browser.reconcile\",\"params\":{\"provenance\":{\"channel\":\"release\",\"browser\":\"firefox\",\"extensionId\":\"omux@xoxd.ai\"},\"sourceId\":\"../source\",\"adapter\":\"github\",\"origin\":\"https://github.com\",\"context\":{\"storeId\":\"store\"}}}",
     };
     const expected = [_]Error{ error.UnsupportedMethod, error.OriginMismatch, error.InvalidRequest, error.InvalidIdentifier };
     for (requests, expected) |request, err| try std.testing.expectError(err, decodeRequest(std.testing.allocator, request, false, 1500));
@@ -660,9 +670,9 @@ test "origin, caller identity, arbitrary methods, duplicate fields and unknown f
 }
 
 test "production export and usage schemas require provider proof" {
-    const production = "{\"version\":1,\"id\":\"r\",\"method\":\"browser.importGrant\",\"params\":{\"provenance\":{\"channel\":\"release\",\"browser\":\"firefox\",\"extensionId\":\"omux@xoxd.ai\"},\"sourceId\":\"s\",\"adapter\":\"claude\",\"origin\":\"https://claude.ai\",\"capsule\":{}}}";
+    const production = "{\"version\":1,\"id\":\"r\",\"method\":\"browser.importGrant\",\"params\":{\"provenance\":{\"channel\":\"release\",\"browser\":\"firefox\",\"extensionId\":\"omux@xoxd.ai\"},\"sourceId\":\"s\",\"adapter\":\"claude\",\"origin\":\"https://claude.ai\",\"context\":{\"storeId\":\"store\"},\"capsule\":{}}}";
     try std.testing.expectError(error.NeedsProviderAdapterProof, decodeRequest(std.testing.allocator, production, false, 1500));
-    const observation = "{\"version\":1,\"id\":\"r\",\"method\":\"browser.observation\",\"params\":{\"provenance\":{\"channel\":\"release\",\"browser\":\"firefox\",\"extensionId\":\"omux@xoxd.ai\"},\"sourceId\":\"s\",\"adapter\":\"github\",\"origin\":\"https://github.com\",\"observation\":{}}}";
+    const observation = "{\"version\":1,\"id\":\"r\",\"method\":\"browser.observation\",\"params\":{\"provenance\":{\"channel\":\"release\",\"browser\":\"firefox\",\"extensionId\":\"omux@xoxd.ai\"},\"sourceId\":\"s\",\"adapter\":\"github\",\"origin\":\"https://github.com\",\"context\":{\"storeId\":\"store\"},\"observation\":{}}}";
     try std.testing.expectError(error.NeedsProviderAdapterProof, decodeRequest(std.testing.allocator, observation, false, 1500));
 }
 
@@ -734,13 +744,24 @@ test "partition keys require absence or one exact object across native validatio
     }
 }
 
+test "every non-health method requires context and import requires matching capsule context" {
+    const methods = [_][]const u8{ "browser.connect", "browser.connectOutcome", "browser.reconcile", "browser.disconnect", "browser.observation", "browser.importGrant" };
+    for (methods) |method| {
+        const extra: []const u8 = if (std.mem.eql(u8, method, "browser.connectOutcome")) ",\"operationId\":\"operation\"" else if (std.mem.eql(u8, method, "browser.observation")) ",\"observation\":{}" else if (std.mem.eql(u8, method, "browser.importGrant")) ",\"capsule\":{}" else "";
+        const payload = try std.fmt.allocPrint(std.testing.allocator, "{{\"version\":1,\"id\":\"request\",\"method\":\"{s}\",\"params\":{{\"sourceId\":\"source-1\",\"adapter\":\"fixture\",\"origin\":\"https://fixture.invalid\",\"provenance\":{{\"channel\":\"release\",\"browser\":\"firefox\",\"extensionId\":\"omux@xoxd.ai\"}}{s}}}}}", .{ method, extra });
+        defer std.testing.allocator.free(payload);
+        try std.testing.expectError(error.InvalidRequest, decodeRequest(std.testing.allocator, payload, true, 1500));
+    }
+    try alteredImportError("\"context\":{\"storeId\":\"firefox-container-1\"}", "\"context\":{\"storeId\":\"other-store\"}", error.InvalidCookieScope);
+}
+
 test "generic observations have bounded units, finite values and freshness" {
-    const accepted = "{\"version\":1,\"id\":\"r\",\"method\":\"browser.observation\",\"params\":{\"provenance\":{\"channel\":\"release\",\"browser\":\"firefox\",\"extensionId\":\"omux@xoxd.ai\"},\"sourceId\":\"s\",\"adapter\":\"fixture\",\"origin\":\"https://fixture.invalid\",\"observation\":{\"resource\":\"uploads\",\"unit\":\"bytes\",\"value\":100,\"limit\":200,\"observedAt\":1000,\"expiresAt\":2000}}}";
+    const accepted = "{\"version\":1,\"id\":\"r\",\"method\":\"browser.observation\",\"params\":{\"provenance\":{\"channel\":\"release\",\"browser\":\"firefox\",\"extensionId\":\"omux@xoxd.ai\"},\"sourceId\":\"s\",\"adapter\":\"fixture\",\"origin\":\"https://fixture.invalid\",\"context\":{\"storeId\":\"fixture-store\"},\"observation\":{\"resource\":\"uploads\",\"unit\":\"bytes\",\"value\":100,\"limit\":200,\"observedAt\":1000,\"expiresAt\":2000}}}";
     var parsed = try decodeRequest(std.testing.allocator, accepted, true, 1500);
     defer parsed.deinit();
     try std.testing.expectEqual(Method.observation, parsed.validated.method);
     try std.testing.expectError(error.Expired, decodeRequest(std.testing.allocator, accepted, true, 2000));
-    const invalid = "{\"version\":1,\"id\":\"r\",\"method\":\"browser.observation\",\"params\":{\"provenance\":{\"channel\":\"release\",\"browser\":\"firefox\",\"extensionId\":\"omux@xoxd.ai\"},\"sourceId\":\"s\",\"adapter\":\"fixture\",\"origin\":\"https://fixture.invalid\",\"observation\":{\"resource\":\"uploads\",\"unit\":\"bytes\",\"value\":201,\"limit\":200,\"observedAt\":1000}}}";
+    const invalid = "{\"version\":1,\"id\":\"r\",\"method\":\"browser.observation\",\"params\":{\"provenance\":{\"channel\":\"release\",\"browser\":\"firefox\",\"extensionId\":\"omux@xoxd.ai\"},\"sourceId\":\"s\",\"adapter\":\"fixture\",\"origin\":\"https://fixture.invalid\",\"context\":{\"storeId\":\"fixture-store\"},\"observation\":{\"resource\":\"uploads\",\"unit\":\"bytes\",\"value\":201,\"limit\":200,\"observedAt\":1000}}}";
     try std.testing.expectError(error.InvalidObservation, decodeRequest(std.testing.allocator, invalid, true, 1500));
 }
 
@@ -765,7 +786,7 @@ test "capsule size includes complete serialization overhead" {
 }
 
 test "completion erases input copies and separately unescaped credential values" {
-    const escaped = "{\"version\":1,\"id\":\"r\",\"method\":\"browser.importGrant\",\"params\":{\"provenance\":{\"channel\":\"release\",\"browser\":\"firefox\",\"extensionId\":\"omux@xoxd.ai\"},\"sourceId\":\"s\",\"adapter\":\"fixture\",\"origin\":\"https://fixture.invalid\",\"capsule\":{\"kind\":\"browser_session\",\"purpose\":\"identity_observation\",\"audience\":\"https://fixture.invalid\",\"renewalAuthority\":\"external\",\"browserBound\":false,\"capturedAt\":1000,\"context\":{\"storeId\":\"fixture-store\"},\"cookies\":[],\"storage\":[{\"origin\":\"https://fixture.invalid\",\"key\":\"omux_fixture_state\",\"value\":\"fake\\u002dfixture\\u002dsecret\"}]}}}";
+    const escaped = "{\"version\":1,\"id\":\"r\",\"method\":\"browser.importGrant\",\"params\":{\"provenance\":{\"channel\":\"release\",\"browser\":\"firefox\",\"extensionId\":\"omux@xoxd.ai\"},\"sourceId\":\"s\",\"adapter\":\"fixture\",\"origin\":\"https://fixture.invalid\",\"context\":{\"storeId\":\"fixture-store\"},\"capsule\":{\"kind\":\"browser_session\",\"purpose\":\"identity_observation\",\"audience\":\"https://fixture.invalid\",\"renewalAuthority\":\"external\",\"browserBound\":false,\"capturedAt\":1000,\"context\":{\"storeId\":\"fixture-store\"},\"cookies\":[],\"storage\":[{\"origin\":\"https://fixture.invalid\",\"key\":\"omux_fixture_state\",\"value\":\"fake\\u002dfixture\\u002dsecret\"}]}}}";
     var backing: [32768]u8 = @splat(0);
     var fixed = std.heap.FixedBufferAllocator.init(&backing);
     var parsed = try decodeRequest(fixed.allocator(), escaped, true, 1500);
@@ -806,7 +827,7 @@ test "every source mutation carries syntax-checked provenance" {
     ;
     try std.testing.expectError(error.InvalidRequest, decodeRequest(std.testing.allocator, missing, false, 0));
     const request =
-        \\{"version":1,"id":"r","method":"browser.disconnect","params":{"sourceId":"context-1","adapter":"github","origin":"https://github.com","provenance":{"channel":"release","browser":"firefox","extensionId":"omux@xoxd.ai"}}}
+        \\{"version":1,"id":"r","method":"browser.disconnect","params":{"sourceId":"context-1","adapter":"github","origin":"https://github.com","context":{"storeId":"context-store"},"provenance":{"channel":"release","browser":"firefox","extensionId":"omux@xoxd.ai"}}}
     ;
     var parsed = try decodeRequest(std.testing.allocator, request, false, 0);
     defer parsed.deinit();
@@ -821,10 +842,10 @@ test "required typed channel intent precedes production provider proof" {
         \\{"version":1,"id":"r","method":"browser.importGrant","params":{"sourceId":"context","adapter":"github","origin":"https://github.com","provenance":{"browser":"chromium","extensionId":"id"},"capsule":{}}}
     ;
     const unknown =
-        \\{"version":1,"id":"r","method":"browser.importGrant","params":{"sourceId":"context","adapter":"github","origin":"https://github.com","provenance":{"browser":"chromium","extensionId":"id","channel":"unknown"},"capsule":{}}}
+        \\{"version":1,"id":"r","method":"browser.importGrant","params":{"sourceId":"context","adapter":"github","origin":"https://github.com","context":{"storeId":"context-store"},"provenance":{"browser":"chromium","extensionId":"id","channel":"unknown"},"capsule":{}}}
     ;
     const accepted =
-        \\{"version":1,"id":"r","method":"browser.importGrant","params":{"sourceId":"context","adapter":"github","origin":"https://github.com","provenance":{"browser":"chromium","extensionId":"id","channel":"development"},"capsule":{}}}
+        \\{"version":1,"id":"r","method":"browser.importGrant","params":{"sourceId":"context","adapter":"github","origin":"https://github.com","context":{"storeId":"context-store"},"provenance":{"browser":"chromium","extensionId":"id","channel":"development"},"capsule":{}}}
     ;
     try std.testing.expectError(error.InvalidRequest, decodeRequest(std.testing.allocator, missing, false, 0));
     try std.testing.expectError(error.InvalidChannel, decodeRequest(std.testing.allocator, unknown, false, 0));

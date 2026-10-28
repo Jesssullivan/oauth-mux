@@ -91,13 +91,17 @@ def project(frame, identity):
     if method == "browser.health":
         require(set(params) == {"provenance"} and (identifier in STATIC_IDS or UUID.fullmatch(identifier)))
     else:
-        base = {"sourceId", "adapter", "origin", "provenance", "operationId"}
+        base = {"sourceId", "adapter", "origin", "context", "provenance", "operationId"}
         required = base | ({"expectedRevision"} if method != "browser.connectOutcome" else set())
         if method == "browser.disconnect":
             required |= {"expectedGeneration"}
         require(required <= set(params) <= required | {"expectedRevision"}
                 and params["sourceId"] == SOURCE and params["adapter"] == "github"
-                and params["origin"] == "https://github.com")
+                and params["origin"] == "https://github.com"
+                and type(params["context"]) is dict
+                and set(params["context"]) <= {"storeId", "firstPartyDomain"}
+                and params["context"].get("storeId") == SOURCE
+                and params["context"].get("firstPartyDomain", "") == "")
         require(identifier in SOURCE_IDS or UUID.fullmatch(identifier))
         operation = params["operationId"]
         require(type(operation) is str and (operation in OPERATIONS or UUID.fullmatch(operation))

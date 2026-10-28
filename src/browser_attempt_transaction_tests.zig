@@ -28,8 +28,8 @@ fn controlCall(actor: *engine.Engine, method: []const u8, params: anytype) !Repl
 }
 fn browserMessage(method: []const u8, id: []const u8, extension: []const u8, changed: bool) ![]u8 {
     const provenance = .{ .browser = "chromium", .extensionId = extension, .channel = "release" };
-    if (std.mem.eql(u8, method, "browser.connect") or std.mem.eql(u8, method, "browser.disconnect") or std.mem.eql(u8, method, "browser.reconcile")) return std.json.Stringify.valueAlloc(allocator, .{ .version = 1, .id = id, .method = method, .params = .{ .sourceId = "opaque-browser-source", .adapter = "codex", .origin = "https://chatgpt.com", .provenance = provenance } }, .{});
-    return std.json.Stringify.valueAlloc(allocator, .{ .version = 1, .id = id, .method = method, .params = .{ .sourceId = "opaque-browser-source", .adapter = "codex", .origin = "https://chatgpt.com", .provenance = provenance, .capsule = .{ .changed = changed } } }, .{});
+    if (std.mem.eql(u8, method, "browser.connect") or std.mem.eql(u8, method, "browser.disconnect") or std.mem.eql(u8, method, "browser.reconcile")) return std.json.Stringify.valueAlloc(allocator, .{ .version = 1, .id = id, .method = method, .params = .{ .sourceId = "opaque-browser-source", .adapter = "codex", .origin = "https://chatgpt.com", .context = .{ .storeId = "opaque-browser-source" }, .provenance = provenance } }, .{});
+    return std.json.Stringify.valueAlloc(allocator, .{ .version = 1, .id = id, .method = method, .params = .{ .sourceId = "opaque-browser-source", .adapter = "codex", .origin = "https://chatgpt.com", .context = .{ .storeId = "opaque-browser-source" }, .provenance = provenance, .capsule = .{ .changed = changed } } }, .{});
 }
 fn counts(actor: *engine.Engine) ![3]u64 {
     var reply = try controlCall(actor, "reliability.lifecycle", @as(?u8, null));
@@ -85,9 +85,9 @@ fn outcomeMessage(method: []const u8, id: []const u8, source_id: []const u8, ope
     defer if (revision_text) |value| allocator.free(value);
     const generation_text = if (generation) |value| try std.fmt.allocPrint(allocator, "{d}", .{value}) else null;
     defer if (generation_text) |value| allocator.free(value);
-    if (generation_text) |value| return std.json.Stringify.valueAlloc(allocator, .{ .version = 1, .id = id, .method = method, .params = .{ .sourceId = source_id, .adapter = "codex", .origin = "https://chatgpt.com", .provenance = provenance, .operationId = operation_id, .expectedRevision = revision_text.?, .expectedGeneration = value } }, .{});
-    if (revision_text) |value| return std.json.Stringify.valueAlloc(allocator, .{ .version = 1, .id = id, .method = method, .params = .{ .sourceId = source_id, .adapter = "codex", .origin = "https://chatgpt.com", .provenance = provenance, .operationId = operation_id, .expectedRevision = value } }, .{});
-    return std.json.Stringify.valueAlloc(allocator, .{ .version = 1, .id = id, .method = method, .params = .{ .sourceId = source_id, .adapter = "codex", .origin = "https://chatgpt.com", .provenance = provenance, .operationId = operation_id } }, .{});
+    if (generation_text) |value| return std.json.Stringify.valueAlloc(allocator, .{ .version = 1, .id = id, .method = method, .params = .{ .sourceId = source_id, .adapter = "codex", .origin = "https://chatgpt.com", .context = .{ .storeId = source_id }, .provenance = provenance, .operationId = operation_id, .expectedRevision = revision_text.?, .expectedGeneration = value } }, .{});
+    if (revision_text) |value| return std.json.Stringify.valueAlloc(allocator, .{ .version = 1, .id = id, .method = method, .params = .{ .sourceId = source_id, .adapter = "codex", .origin = "https://chatgpt.com", .context = .{ .storeId = source_id }, .provenance = provenance, .operationId = operation_id, .expectedRevision = value } }, .{});
+    return std.json.Stringify.valueAlloc(allocator, .{ .version = 1, .id = id, .method = method, .params = .{ .sourceId = source_id, .adapter = "codex", .origin = "https://chatgpt.com", .context = .{ .storeId = source_id }, .provenance = provenance, .operationId = operation_id } }, .{});
 }
 
 test "browser Connect immutable outcome survives lost reply and restart without changing current authority" {
@@ -332,7 +332,7 @@ test "explicit browser disconnect fences a retained import attempt across restar
         .version = 1,
         .id = "independent-connect",
         .method = "browser.connect",
-        .params = .{ .sourceId = "independent-browser-source", .adapter = "codex", .origin = "https://chatgpt.com", .provenance = .{ .browser = "chromium", .extensionId = "extension-a", .channel = "release" } },
+        .params = .{ .sourceId = "independent-browser-source", .adapter = "codex", .origin = "https://chatgpt.com", .context = .{ .storeId = "independent-browser-source" }, .provenance = .{ .browser = "chromium", .extensionId = "extension-a", .channel = "release" } },
     }, .{});
     defer allocator.free(independent_payload);
     {
@@ -474,8 +474,8 @@ test "browser channel fence precedes health mutations and provider refusal accou
     const attempts_before = actor.browser_attempts != null;
     const requests = [_][]const u8{
         "{\"version\":1,\"id\":\"wrong-health\",\"method\":\"browser.health\",\"params\":{\"provenance\":{\"browser\":\"chromium\",\"extensionId\":\"extension-a\",\"channel\":\"development\"}}}",
-        "{\"version\":1,\"id\":\"wrong-connect\",\"method\":\"browser.connect\",\"params\":{\"sourceId\":\"opaque-browser-source\",\"adapter\":\"codex\",\"origin\":\"https://chatgpt.com\",\"provenance\":{\"browser\":\"chromium\",\"extensionId\":\"extension-a\",\"channel\":\"development\"}}}",
-        "{\"version\":1,\"id\":\"wrong-import\",\"method\":\"browser.importGrant\",\"params\":{\"sourceId\":\"opaque-browser-source\",\"adapter\":\"codex\",\"origin\":\"https://chatgpt.com\",\"provenance\":{\"browser\":\"chromium\",\"extensionId\":\"extension-a\",\"channel\":\"development\"},\"capsule\":{}}}",
+        "{\"version\":1,\"id\":\"wrong-connect\",\"method\":\"browser.connect\",\"params\":{\"sourceId\":\"opaque-browser-source\",\"adapter\":\"codex\",\"origin\":\"https://chatgpt.com\",\"context\":{\"storeId\":\"opaque-browser-source\"},\"provenance\":{\"browser\":\"chromium\",\"extensionId\":\"extension-a\",\"channel\":\"development\"}}}",
+        "{\"version\":1,\"id\":\"wrong-import\",\"method\":\"browser.importGrant\",\"params\":{\"sourceId\":\"opaque-browser-source\",\"adapter\":\"codex\",\"origin\":\"https://chatgpt.com\",\"context\":{\"storeId\":\"opaque-browser-source\"},\"provenance\":{\"browser\":\"chromium\",\"extensionId\":\"extension-a\",\"channel\":\"development\"},\"capsule\":{}}}",
         "{\"version\":1,\"id\":\"missing-channel\",\"method\":\"browser.importGrant\",\"params\":{\"sourceId\":\"opaque-browser-source\",\"adapter\":\"codex\",\"origin\":\"https://chatgpt.com\",\"provenance\":{\"browser\":\"chromium\",\"extensionId\":\"extension-a\"},\"capsule\":{}}}",
     };
     for (requests, 0..) |payload, index| {

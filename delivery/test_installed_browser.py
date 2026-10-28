@@ -282,7 +282,7 @@ def inside(default_bundle: Path, development_bundle: Path, release_evaluation_ex
 
     def request(host: Host, method: str, identifier: str, *, validation_error: str | None = None, **extra) -> dict:
         params = {"sourceId": "synthetic-context-1", "adapter": "github", "origin": "https://github.com",
-                  "provenance": provenance(channel=host.channel)}
+                  "context": {"storeId": "synthetic-context-1"}, "provenance": provenance(channel=host.channel)}
         params.update(extra)
         return host.call(envelope(method, identifier, params), validation_error=validation_error)
 

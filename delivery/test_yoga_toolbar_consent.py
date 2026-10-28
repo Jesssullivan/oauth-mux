@@ -356,6 +356,7 @@ class NativeOutcomeRecorderTest(unittest.TestCase):
 
     def message(self, method="browser.connect", identifier="chromium-lost-connect"):
         params = {"sourceId": native_implementation.SOURCE, "adapter": "github", "origin": "https://github.com",
+                  "context": {"storeId": native_implementation.SOURCE},
                   "provenance": {"browser": "chromium", "extensionId": self.identity, "channel": "development"},
                   "operationId": "chromium-original-operation", "expectedRevision": "9007199254740993"}
         if method == "browser.disconnect":

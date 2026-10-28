@@ -235,7 +235,8 @@ def inside(bundle, extension_archive, chromium, node, harness, keyring, root, re
         identifier = "chromium-wrong-channel-" + method
         params = {"provenance": {"browser": "chromium", "extensionId": identity, "channel": "release"}}
         if method == "browser.connect":
-            params.update(sourceId="chromium-cross-channel-context", adapter="github", origin="https://github.com")
+            params.update(sourceId="chromium-cross-channel-context", adapter="github", origin="https://github.com",
+                          context={"storeId": "chromium-cross-channel-context"})
         response = native_request(method, identifier, params)
         require(response.get("version") == 1 and response.get("id") == identifier
                 and "result" not in response and response.get("error", {}).get("code") == "BrowserChannelMismatch",
@@ -280,6 +281,7 @@ def inside(bundle, extension_archive, chromium, node, harness, keyring, root, re
         independent_id = "installed-chromium-independent-context"
         independent_response = native_request("browser.connect", "chromium-independent-connect", {
             "sourceId": independent_id, "adapter": "github", "origin": "https://github.com",
+            "context": {"storeId": independent_id},
             "provenance": {"browser": "chromium", "extensionId": identity, "channel": "development"}})
         require(independent_response.get("result", {}).get("accepted") is True
                 and "error" not in independent_response, "independent synthetic source refused")
