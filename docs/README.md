@@ -43,6 +43,7 @@ grants, native continuity and achieved reliability baselines remain unproved.
 | Recorded design decisions | [ADR index](decisions/README.md) |
 | Identity, sources, grants and secret custody | [Lifecycle contract](spec/native-lifecycle-and-custody.md), [threat model](security/native-account-threat-model.md) |
 | Native attachment and safe request handoff | [Adapter contract](spec/native-adapter-contract.md) |
+| Browser acquisition declarations, context and enrollment join | [Browser acquisition contract](spec/browser-acquisition-contract.md) |
 | Reliability targets and SLA eligibility | [Service objectives](reliability/service-objectives.md) |
 | Status, failures and repair | [Native operations](runbooks/native-operations.md) |
 | Repository duties and claim custody | [Repository roles](governance/repository-roles.md) |

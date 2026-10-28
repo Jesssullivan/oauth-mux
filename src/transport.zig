@@ -155,7 +155,8 @@ pub const Request = struct {
             }
         }
         if (self.browser_authorization) |auth| {
-            if (!std.mem.eql(u8, auth.host, self.endpoint.host()) or !std.mem.eql(u8, auth.request_path, self.endpoint.path())) return error.CredentialAudienceMismatch;
+            if (auth.purpose != .identity_observation or !self.endpoint.provesIdentity() or !std.mem.eql(u8, auth.audience, self.endpoint.origin()) or
+                !std.mem.eql(u8, auth.host, self.endpoint.host()) or !std.mem.eql(u8, auth.request_path, self.endpoint.path())) return error.CredentialAudienceMismatch;
             if (!validHandle(auth.store_id) or self.endpoint == .fixture_identity or self.endpoint == .fixture_tls_identity) return error.InvalidCredential;
             if (auth.partition_key) |key| try browser.validatePartition(key);
             if (auth.first_party_domain) |domain| if (!browser.validFirstPartyDomain(domain)) return error.InvalidCredential;
@@ -1775,6 +1776,8 @@ fn duplicateBrowserAuthorization(allocator: std.mem.Allocator, auth: browser.Sco
     errdefer allocator.free(owned.request_path);
     owned.store_id = try allocator.dupe(u8, auth.store_id);
     errdefer allocator.free(owned.store_id);
+    owned.audience = try allocator.dupe(u8, auth.audience);
+    errdefer allocator.free(owned.audience);
     owned.first_party_domain = if (auth.first_party_domain) |value| try allocator.dupe(u8, value) else null;
     errdefer if (owned.first_party_domain) |value| allocator.free(value);
     if (auth.partition_key) |key| owned.partition_key = .{ .top_level_site = try allocator.dupe(u8, key.top_level_site), .has_cross_site_ancestor = key.has_cross_site_ancestor };
@@ -1785,6 +1788,7 @@ fn destroyBrowserAuthorization(allocator: std.mem.Allocator, auth: *browser.Scop
     allocator.free(auth.host);
     allocator.free(auth.request_path);
     allocator.free(auth.store_id);
+    allocator.free(auth.audience);
     if (auth.first_party_domain) |value| allocator.free(value);
     if (auth.partition_key) |key| allocator.free(key.top_level_site);
     auth.deinit(allocator);
@@ -2784,18 +2788,46 @@ test "abandoning paused stream releases chunks and owned completion survives shu
     try std.testing.expectEqualStrings("{\"subject\":\"fixture-1\"}", completion.result.response.body);
 }
 
-test "browser authorization cannot cross a declared endpoint or outlive custody" {
+test "browser authorization cannot cross purpose, audience, identity endpoint or custody" {
     var header = [_]u8{ 'a', '=', 'b' };
     var request: Request = .{
         .endpoint = .github_identity,
         .account_id = "account-1",
         .grant_id = "grant-1",
-        .browser_authorization = .{ .bytes = &header, .host = "other.invalid", .request_path = "/user", .store_id = "store-1", .partition_key = null, .first_party_domain = null, .custody_until_unix = wallClockSeconds() + 10, .provider_expires_unix = null },
+        .browser_authorization = .{ .bytes = &header, .host = "other.invalid", .request_path = "/user", .store_id = "store-1", .partition_key = null, .first_party_domain = null, .purpose = .identity_observation, .audience = "https://api.github.com", .custody_until_unix = wallClockSeconds() + 10, .provider_expires_unix = null },
     };
     try std.testing.expectError(error.CredentialAudienceMismatch, request.validate());
     request.browser_authorization.?.host = "api.github.com";
+    try request.validate();
+    request.browser_authorization.?.audience = "https://github.com";
+    try std.testing.expectError(error.CredentialAudienceMismatch, request.validate());
+    request.browser_authorization.?.audience = "https://api.github.com";
+    request.browser_authorization.?.purpose = .terminal_api;
+    try std.testing.expectError(error.CredentialAudienceMismatch, request.validate());
+    request.browser_authorization.?.purpose = .identity_observation;
+    request.endpoint = .github_capacity;
+    request.browser_authorization.?.request_path = "/rate_limit";
+    try std.testing.expectError(error.CredentialAudienceMismatch, request.validate());
+    request.endpoint = .github_identity;
+    request.browser_authorization.?.request_path = "/user";
     request.browser_authorization.?.custody_until_unix = wallClockSeconds() - 1;
     try std.testing.expectError(error.CredentialExpired, request.validate());
+}
+
+test "owned browser authorization deep-copies purpose audience metadata" {
+    var header = [_]u8{ 'a', '=', 'b' };
+    const request: Request = .{
+        .endpoint = .github_identity,
+        .account_id = "account-1",
+        .grant_id = "grant-1",
+        .browser_authorization = .{ .bytes = &header, .host = "api.github.com", .request_path = "/user", .store_id = "store-1", .partition_key = null, .first_party_domain = null, .purpose = .identity_observation, .audience = "https://api.github.com", .custody_until_unix = wallClockSeconds() + 10, .provider_expires_unix = null },
+    };
+    var owned = try OwnedRequest.init(std.testing.allocator, request);
+    defer owned.deinit(std.testing.allocator);
+    const copied = owned.request.browser_authorization.?;
+    try std.testing.expectEqual(browser.Purpose.identity_observation, copied.purpose);
+    try std.testing.expectEqualStrings("https://api.github.com", copied.audience);
+    try std.testing.expect(copied.audience.ptr != request.browser_authorization.?.audience.ptr);
 }
 
 test "typed provider readers retain durable identity and separate capacity evidence" {

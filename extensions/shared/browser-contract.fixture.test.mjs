@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { ADAPTERS, getAdapter } from "./adapters.mjs";
 import { acquireGrant } from "./acquisition.mjs";
-import { AcquisitionError, validateCapsule } from "./protocol.mjs";
+import { AcquisitionError, validateCapsule, MAX_SECRET_BYTES } from "./protocol.mjs";
 
 const fixture = getAdapter("fixture", { allowFixture: true });
 const capsule = Object.freeze({
@@ -13,6 +13,7 @@ const capsule = Object.freeze({
   browserBound: false,
   capturedAt: 1000,
   expiresAt: 1200,
+  context: Object.freeze({ storeId: "fixture-store", firstPartyDomain: "" }),
   cookies: Object.freeze([Object.freeze({
     name: "omux_fixture_session",
     value: "synthetic-fixture-value",
@@ -50,11 +51,25 @@ test("browser contract fixture refuses undeclared store partition and FPI expans
   for (const context of [
     { partitionKey: { topLevelSite: fixture.origin } },
     { firstPartyDomain: "fixture.invalid" },
+    { storeId: "other-store" },
     { storeId: "other-store", partitionKey: { topLevelSite: fixture.origin } },
   ]) {
     const candidate = { ...capsule, cookies: [{ ...capsule.cookies[0], ...context }] };
     assert.throws(() => validateCapsule(candidate, fixture), fails("wrong_cookie_partition"));
   }
+});
+
+test("storage-only capsules retain context and count complete serialized size", () => {
+  const storageOnly = { ...capsule, cookies: [], storage: [{ origin: fixture.origin, key: "omux_fixture_state", value: "synthetic-storage" }] };
+  assert.equal(validateCapsule(storageOnly, fixture).context.storeId, "fixture-store");
+  const missingContext = { ...storageOnly };
+  delete missingContext.context;
+  assert.throws(() => validateCapsule(missingContext, fixture), fails("invalid_fields"));
+  const storageKeys = Array.from({ length: 16 }, (_, index) => `fixture-${index}`);
+  const boundedAdapter = { ...fixture, storageKeys };
+  const storage = count => storageKeys.slice(0, count).map(key => ({ origin: fixture.origin, key, value: "x".repeat(MAX_SECRET_BYTES) }));
+  validateCapsule({ ...storageOnly, storage: storage(15) }, boundedAdapter);
+  assert.throws(() => validateCapsule({ ...storageOnly, storage: storage(16) }, boundedAdapter), fails("capsule_too_large"));
 });
 
 test("production declarations have fixed authority but no enabled acquisition path", async () => {
@@ -79,7 +94,7 @@ test("production declarations have fixed authority but no enabled acquisition pa
 test("invalid capture selectors fail before a fixture browser read", async () => {
   for (const options of [{ now: () => Number.NaN }, { now: () => 1000, storeId: "../store" }]) {
     let reads = 0;
-    await assert.rejects(acquireGrant({ adapter, cookies: { async getAll() { reads++; return []; } }, ...options }));
+    await assert.rejects(acquireGrant({ adapter: fixture, cookies: { async getAll() { reads++; return []; } }, ...options }));
     assert.equal(reads, 0);
   }
 });

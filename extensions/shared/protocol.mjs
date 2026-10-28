@@ -49,7 +49,21 @@ export function exactOrigin(origin) {
   return origin;
 }
 
-function validateCookie(cookie, adapter) {
+function validateBrowserContext(context, adapter) {
+  fields(context, ["storeId", "partitionKey", "firstPartyDomain"], ["storeId"]);
+  id(context.storeId);
+  optional(context, "firstPartyDomain", value => string(value, 256));
+  if ((context.firstPartyDomain ?? "") !== adapter.browserContext.firefoxFirstPartyDomain) fail("wrong_cookie_partition");
+  if (adapter.browserContext.partition === "unpartitioned" && Object.hasOwn(context, "partitionKey")) fail("wrong_cookie_partition");
+  if (adapter.browserContext.partition === "origin") {
+    if (!Object.hasOwn(context, "partitionKey")) fail("wrong_cookie_partition");
+    fields(context.partitionKey, ["topLevelSite", "hasCrossSiteAncestor"], ["topLevelSite"]);
+    if (exactOrigin(context.partitionKey.topLevelSite) !== adapter.origin) fail("wrong_cookie_partition");
+    optional(context.partitionKey, "hasCrossSiteAncestor", boolean);
+  }
+}
+
+function validateCookie(cookie, adapter, context) {
   fields(cookie, ["name", "value", "domain", "path", "secure", "httpOnly", "hostOnly", "session", "sameSite", "storeId", "expirationDate", "partitionKey", "firstPartyDomain"],
     ["name", "value", "domain", "path", "secure", "httpOnly", "hostOnly", "session", "sameSite", "storeId"]);
   for (const key of ["name", "domain", "path", "storeId"]) string(cookie[key]);
@@ -61,19 +75,18 @@ function validateCookie(cookie, adapter) {
   optional(cookie, "expirationDate", number);
   if (cookie.session === Object.hasOwn(cookie, "expirationDate")) fail("invalid_cookie_expiry");
   optional(cookie, "firstPartyDomain", value => string(value, 256));
-  if ((cookie.firstPartyDomain ?? "") !== adapter.browserContext.firefoxFirstPartyDomain) fail("wrong_cookie_partition");
-  if (adapter.browserContext.partition === "unpartitioned" && Object.hasOwn(cookie, "partitionKey")) fail("wrong_cookie_partition");
-  if (adapter.browserContext.partition === "origin") {
-    if (!Object.hasOwn(cookie, "partitionKey")) fail("wrong_cookie_partition");
+  if (cookie.storeId !== context.storeId || (cookie.firstPartyDomain ?? "") !== (context.firstPartyDomain ?? "")) fail("wrong_cookie_partition");
+  if (Object.hasOwn(cookie, "partitionKey") !== Object.hasOwn(context, "partitionKey")) fail("wrong_cookie_partition");
+  if (cookie.partitionKey) {
     fields(cookie.partitionKey, ["topLevelSite", "hasCrossSiteAncestor"], ["topLevelSite"]);
-    if (exactOrigin(cookie.partitionKey.topLevelSite) !== adapter.origin) fail("wrong_cookie_partition");
     optional(cookie.partitionKey, "hasCrossSiteAncestor", boolean);
+    if (cookie.partitionKey.topLevelSite !== context.partitionKey.topLevelSite || (cookie.partitionKey.hasCrossSiteAncestor ?? null) !== (context.partitionKey.hasCrossSiteAncestor ?? null)) fail("wrong_cookie_partition");
   }
 }
 
 export function validateCapsule(capsule, adapter) {
-  fields(capsule, ["kind", "purpose", "audience", "renewalAuthority", "browserBound", "capturedAt", "expiresAt", "cookies", "storage"],
-    ["kind", "purpose", "audience", "renewalAuthority", "browserBound", "capturedAt", "cookies", "storage"]);
+  fields(capsule, ["kind", "purpose", "audience", "renewalAuthority", "browserBound", "capturedAt", "expiresAt", "context", "cookies", "storage"],
+    ["kind", "purpose", "audience", "renewalAuthority", "browserBound", "capturedAt", "context", "cookies", "storage"]);
   if (adapter.grantExport !== "enabled") fail("grant_export_unproven");
   if (capsule.kind !== "browser_session" || capsule.purpose !== adapter.purpose || capsule.audience !== adapter.audience || capsule.renewalAuthority !== adapter.renewalAuthority) fail("invalid_grant_authority");
   boolean(capsule.browserBound);
@@ -83,11 +96,12 @@ export function validateCapsule(capsule, adapter) {
   if (Object.hasOwn(capsule, "expiresAt") && capsule.expiresAt <= capsule.capturedAt) fail("expired_grant");
   if (!Array.isArray(capsule.cookies) || !Array.isArray(capsule.storage) || capsule.cookies.length > 32 || capsule.storage.length > 16) fail("invalid_capsule");
   if (capsule.cookies.length + capsule.storage.length === 0) fail("empty_grant");
+  validateBrowserContext(capsule.context, adapter);
   const cookieKeys = new Set();
   const storeIds = new Set();
   const partitionKeys = new Set();
   for (const cookie of capsule.cookies) {
-    validateCookie(cookie, adapter);
+    validateCookie(cookie, adapter, capsule.context);
     if (cookie.expirationDate <= capsule.capturedAt) fail("expired_grant");
     if (Object.hasOwn(cookie, "expirationDate") && (!Object.hasOwn(capsule, "expiresAt") || capsule.expiresAt > Math.floor(cookie.expirationDate))) fail("invalid_grant_expiry");
     storeIds.add(cookie.storeId);

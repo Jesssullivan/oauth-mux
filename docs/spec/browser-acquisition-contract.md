@@ -32,18 +32,23 @@ is not API-call authorization. Import never transfers refresh ownership.
 ## Capsule schema and fidelity
 
 Protocol v1 `browser.importGrant` capsules require `kind`, `purpose`, `audience`,
-`renewalAuthority`, `browserBound`, `capturedAt`, `cookies`, and `storage`;
-`expiresAt` is optional. `kind` is `browser_session`. Every authority field must
-equal the selected fixed declaration, and unknown fields are refused.
+`renewalAuthority`, `browserBound`, `capturedAt`, `context`, `cookies`, and
+`storage`; `expiresAt` is optional. `kind` is `browser_session`. Every authority
+field must equal the selected fixed declaration, and unknown fields are refused.
+The complete compact serialized capsule, including context and schema overhead,
+is limited to 128 KiB in both JavaScript and native decode, not merely the sum of
+secret values.
 
-Cookies are limited to exact declared name, domain, path, and `hostOnly` tuples.
+Cookies are limited to exact declared name, domain, path, and `hostOnly` tuples;
+independent name/path lists cannot create undeclared cross-product tuples.
 Secure transport, bounded values, SameSite syntax, session/persistent expiry
 shape, and duplicate detection are mandatory. Storage is limited to exact
-origin/key declarations. A capsule represents one cookie store and one partition
-and Firefox first-party domain; mixed or undeclared contexts are refused rather
-than flattened. `unpartitioned` declarations reject any partition key and require
-an absent/empty first-party domain. `origin` declarations require the exact
-provider origin as `topLevelSite` and the declared first-party domain.
+origin/key declarations. Every capsule, including storage-only import, carries
+its selected `storeId` and exact partition/FPI context. Every cookie must match
+that capsule context; mixed or undeclared contexts are refused rather than
+flattened. `unpartitioned` declarations reject any partition key and require an
+absent/empty first-party domain. `origin` declarations require the exact provider
+origin as `topLevelSite` and the declared first-party domain.
 
 `capturedAt` and `expiresAt` are nonnegative integral Unix seconds. Capture may
 not be in the future beyond the bounded clock-skew allowance. Expiry must be
@@ -58,6 +63,10 @@ fixture. A `browser_required` declaration cannot be materialized as a portable
 Cookie header. `src/browser_grant.zig` independently checks exact audience,
 store, partition/FPI, path, expiry, and declaration scope and carries purpose,
 audience, context, custody ceiling, and provider expiry with scoped headers.
+Transport deep-copies that metadata and admits browser authorization only for an
+`identity_observation` purpose and a fixed identity endpoint whose exact HTTPS
+origin, host, and path match. In particular, a `github.com` browser audience is
+not authority for `api.github.com/user`; this creates no GitHub acquisition path.
 
 ## Required daemon join
 

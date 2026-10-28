@@ -25,6 +25,8 @@ pub const Provenance = struct {
 pub const Adapter = enum { codex, claude, github, fixture };
 pub const ExportCapability = enum { needs_provider_adapter_proof, fixture_only };
 pub const Partition = enum { unpartitioned, origin };
+pub const PartitionKey = struct { top_level_site: []const u8, has_cross_site_ancestor: ?bool = null };
+pub const BrowserContext = struct { store_id: []const u8, partition_key: ?PartitionKey = null, first_party_domain: []const u8 = "" };
 pub const CookieRule = struct { name: []const u8, domain: []const u8, path: []const u8, host_only: bool };
 pub const Policy = struct {
     adapter: Adapter,
@@ -86,6 +88,7 @@ pub const Validated = struct {
     expected_revision: ?u64 = null,
     expected_generation: ?u64 = null,
     capsule: ?std.json.Value = null,
+    capsule_context: ?BrowserContext = null,
     observation: ?std.json.Value = null,
     browser_bound: bool = false,
     expires_at: ?i64 = null,
@@ -207,7 +210,24 @@ fn finiteNumber(value: std.json.Value) Error!f64 {
     return n;
 }
 
-fn verifyCookie(cookie: std.json.Value, declaration: Policy, now_unix: i64) Error!void {
+fn verifyBrowserContext(value: std.json.Value, declaration: Policy) Error!BrowserContext {
+    try fields(value, &.{"storeId"}, &.{ "partitionKey", "firstPartyDomain" });
+    const store_id = try identifier(try member(value, "storeId"), 128);
+    const first_party = if (value.object.get("firstPartyDomain")) |v| try string(v) else "";
+    if (!std.mem.eql(u8, first_party, declaration.firefox_first_party_domain)) return error.InvalidCookieScope;
+    const partition = value.object.get("partitionKey");
+    if ((declaration.partition == .origin) != (partition != null)) return error.InvalidCookieScope;
+    var result: BrowserContext = .{ .store_id = store_id, .first_party_domain = first_party };
+    if (partition) |partition_value| {
+        try fields(partition_value, &.{"topLevelSite"}, &.{"hasCrossSiteAncestor"});
+        const top_level = try string(try member(partition_value, "topLevelSite"));
+        if (!std.mem.eql(u8, top_level, declaration.origin)) return error.InvalidCookieScope;
+        result.partition_key = .{ .top_level_site = top_level, .has_cross_site_ancestor = if (partition_value.object.get("hasCrossSiteAncestor")) |v| try boolean(v) else null };
+    }
+    return result;
+}
+
+fn verifyCookie(cookie: std.json.Value, declaration: Policy, context: BrowserContext, now_unix: i64) Error!void {
     try fields(cookie, &.{ "name", "value", "domain", "path", "secure", "httpOnly", "hostOnly", "session", "sameSite", "storeId" }, &.{ "expirationDate", "partitionKey", "firstPartyDomain" });
     const name = try string(try member(cookie, "name"));
     const domain = try string(try member(cookie, "domain"));
@@ -224,7 +244,8 @@ fn verifyCookie(cookie: std.json.Value, declaration: Policy, now_unix: i64) Erro
     if (!try boolean(try member(cookie, "secure"))) return error.InvalidCookieScope;
     _ = try boolean(try member(cookie, "httpOnly"));
     const session = try boolean(try member(cookie, "session"));
-    _ = try identifier(try member(cookie, "storeId"), 128);
+    const store_id = try identifier(try member(cookie, "storeId"), 128);
+    if (!std.mem.eql(u8, store_id, context.store_id)) return error.InvalidCookieScope;
     const same_site = try string(try member(cookie, "sameSite"));
     var valid_same_site = false;
     for ([_][]const u8{ "no_restriction", "lax", "strict", "unspecified" }) |same_site_name| if (std.mem.eql(u8, same_site_name, same_site)) {
@@ -238,14 +259,16 @@ fn verifyCookie(cookie: std.json.Value, declaration: Policy, now_unix: i64) Erro
         if (expiry <= @as(f64, @floatFromInt(now_unix))) return error.Expired;
     } else if (!session) return error.InvalidCookieScope;
     const partition = cookie.object.get("partitionKey");
-    if ((declaration.partition == .origin) != (partition != null)) return error.InvalidCookieScope;
+    if ((declaration.partition == .origin) != (partition != null) or (partition != null) != (context.partition_key != null)) return error.InvalidCookieScope;
     if (partition) |value| {
         try fields(value, &.{"topLevelSite"}, &.{"hasCrossSiteAncestor"});
-        if (!std.mem.eql(u8, try string(try member(value, "topLevelSite")), declaration.origin)) return error.InvalidCookieScope;
-        if (value.object.get("hasCrossSiteAncestor")) |v| _ = try boolean(v);
+        const expected = context.partition_key.?;
+        if (!std.mem.eql(u8, try string(try member(value, "topLevelSite")), expected.top_level_site)) return error.InvalidCookieScope;
+        const ancestor = if (value.object.get("hasCrossSiteAncestor")) |v| try boolean(v) else null;
+        if (ancestor != expected.has_cross_site_ancestor) return error.InvalidCookieScope;
     }
     const first_party = if (cookie.object.get("firstPartyDomain")) |v| try string(v) else "";
-    if (!std.mem.eql(u8, first_party, declaration.firefox_first_party_domain)) return error.InvalidCookieScope;
+    if (!std.mem.eql(u8, first_party, context.first_party_domain)) return error.InvalidCookieScope;
 }
 
 fn verifyStorage(storage: std.json.Value, declaration: Policy) Error!void {
@@ -324,7 +347,7 @@ pub fn validateRequest(value: std.json.Value, allow_fixture: bool, now_unix: i64
         .import_grant => {
             if (declaration.export_capability == .needs_provider_adapter_proof) return error.NeedsProviderAdapterProof;
             const capsule = try member(params, "capsule");
-            try fields(capsule, &.{ "kind", "purpose", "audience", "renewalAuthority", "browserBound", "capturedAt", "cookies", "storage" }, &.{"expiresAt"});
+            try fields(capsule, &.{ "kind", "purpose", "audience", "renewalAuthority", "browserBound", "capturedAt", "context", "cookies", "storage" }, &.{"expiresAt"});
             if (!std.mem.eql(u8, try string(try member(capsule, "kind")), "browser_session") or
                 !std.mem.eql(u8, try string(try member(capsule, "purpose")), declaration.purpose) or
                 !std.mem.eql(u8, try string(try member(capsule, "audience")), declaration.audience) or
@@ -341,19 +364,14 @@ pub fn validateRequest(value: std.json.Value, allow_fixture: bool, now_unix: i64
             const storage = try member(capsule, "storage");
             if (cookies != .array or storage != .array or cookies.array.items.len > max_cookies or storage.array.items.len > max_storage_entries) return error.InvalidCapsule;
             if (cookies.array.items.len == 0 and storage.array.items.len == 0) return error.InvalidCapsule;
-            var capsule_bytes: usize = 0;
+            validated.capsule_context = try verifyBrowserContext(try member(capsule, "context"), declaration);
             for (cookies.array.items) |cookie| {
-                try verifyCookie(cookie, declaration, now_unix);
-                capsule_bytes += (try string(try member(cookie, "value"))).len;
+                try verifyCookie(cookie, declaration, validated.capsule_context.?, now_unix);
                 if (cookie.object.get("expirationDate")) |expiry| {
                     if (validated.expires_at == null or @as(f64, @floatFromInt(validated.expires_at.?)) > try finiteNumber(expiry)) return error.InvalidCapsule;
                 }
             }
-            for (storage.array.items) |entry| {
-                try verifyStorage(entry, declaration);
-                capsule_bytes += (try string(try member(entry, "value"))).len;
-            }
-            if (capsule_bytes > max_capsule_bytes) return error.InvalidCapsule;
+            for (storage.array.items) |entry| try verifyStorage(entry, declaration);
             for (cookies.array.items, 0..) |cookie, index| for (cookies.array.items[0..index]) |previous| {
                 if (std.mem.eql(u8, try string(try member(cookie, "name")), try string(try member(previous, "name"))) and
                     std.mem.eql(u8, try string(try member(cookie, "domain")), try string(try member(previous, "domain"))) and
@@ -471,7 +489,17 @@ fn decode(allocator: std.mem.Allocator, payload: []const u8, allow_fixture: bool
         parsed.deinit();
     }
     const validated = if (ingress_only) try validateIngress(parsed.value, allow_fixture) else try validateRequest(parsed.value, allow_fixture, now_unix);
+    if (validated.capsule) |capsule| try checkCapsuleSize(allocator, capsule);
     return .{ .allocator = allocator, .payload = owned, .parsed = parsed, .validated = validated };
+}
+
+fn checkCapsuleSize(allocator: std.mem.Allocator, capsule: std.json.Value) !void {
+    const serialized = try std.json.Stringify.valueAlloc(allocator, capsule, .{});
+    defer {
+        std.crypto.secureZero(u8, serialized);
+        allocator.free(serialized);
+    }
+    if (serialized.len > max_capsule_bytes) return error.InvalidCapsule;
 }
 
 fn checkJsonDepth(payload: []const u8) Error!void {
@@ -526,7 +554,7 @@ const fixture_connect =
     \\{"version":1,"id":"r1","method":"browser.connect","params":{"sourceId":"source-1","adapter":"fixture","origin":"https://fixture.invalid","provenance":{"channel":"release","browser":"firefox","extensionId":"omux@xoxd.ai"}}}
 ;
 const fixture_import =
-    \\{"version":1,"id":"r2","method":"browser.importGrant","params":{"provenance":{"channel":"release","browser":"firefox","extensionId":"omux@xoxd.ai"},"sourceId":"source-1","adapter":"fixture","origin":"https://fixture.invalid","capsule":{"kind":"browser_session","purpose":"identity_observation","audience":"https://fixture.invalid","renewalAuthority":"external","browserBound":false,"capturedAt":1000,"expiresAt":2000,"cookies":[{"name":"omux_fixture_session","value":"fake-fixture-value","domain":"fixture.invalid","path":"/","secure":true,"httpOnly":true,"hostOnly":true,"session":false,"sameSite":"strict","storeId":"firefox-container-1","expirationDate":2000}],"storage":[]}}}
+    \\{"version":1,"id":"r2","method":"browser.importGrant","params":{"provenance":{"channel":"release","browser":"firefox","extensionId":"omux@xoxd.ai"},"sourceId":"source-1","adapter":"fixture","origin":"https://fixture.invalid","capsule":{"kind":"browser_session","purpose":"identity_observation","audience":"https://fixture.invalid","renewalAuthority":"external","browserBound":false,"capturedAt":1000,"expiresAt":2000,"context":{"storeId":"firefox-container-1"},"cookies":[{"name":"omux_fixture_session","value":"fake-fixture-value","domain":"fixture.invalid","path":"/","secure":true,"httpOnly":true,"hostOnly":true,"session":false,"sameSite":"strict","storeId":"firefox-container-1","expirationDate":2000}],"storage":[]}}}
 ;
 
 test "provider declarations fix identity authority and keep production acquisition disabled" {
@@ -609,6 +637,7 @@ test "capsules retain isolated cookie metadata and external renewal authority" {
     try std.testing.expectEqualStrings("https://fixture.invalid", capsule.object.get("audience").?.string);
     const cookies = capsule.object.get("cookies").?.array.items;
     try std.testing.expectEqualStrings("firefox-container-1", cookies[0].object.get("storeId").?.string);
+    try std.testing.expectEqualStrings("firefox-container-1", parsed.validated.capsule_context.?.store_id);
     try std.testing.expect(cookies[0].object.get("partitionKey") == null);
     try std.testing.expectError(error.Expired, decodeRequest(std.testing.allocator, fixture_import, true, 2000));
 }
@@ -654,6 +683,8 @@ test "capsule cannot expand audience, cookie, partition, storage or renewal auth
     try alteredImportError("\"capturedAt\":1000", "\"capturedAt\":1900", error.InvalidCapsule);
     try alteredImportError("\"expirationDate\":2000", "\"expirationDate\":1700", error.InvalidCapsule);
     try alteredImportError("\"browserBound\":false", "\"browserBound\":true", error.InvalidCapsule);
+    try alteredImportError("\"context\":{\"storeId\":\"firefox-container-1\"}", "\"context\":{\"storeId\":\"other-store\"}", error.InvalidCookieScope);
+    try alteredImportError("\"context\":{\"storeId\":\"firefox-container-1\"},", "", error.InvalidRequest);
 }
 
 test "generic observations have bounded units, finite values and freshness" {
@@ -666,12 +697,33 @@ test "generic observations have bounded units, finite values and freshness" {
     try std.testing.expectError(error.InvalidObservation, decodeRequest(std.testing.allocator, invalid, true, 1500));
 }
 
+test "capsule size includes complete serialization overhead" {
+    const allocator = std.testing.allocator;
+    const secret: [max_secret_bytes]u8 = @splat('x');
+    for ([_]usize{ 15, 16 }) |count| {
+        var payload: std.ArrayList(u8) = .empty;
+        defer payload.deinit(allocator);
+        try payload.appendSlice(allocator, "{\"storage\":[");
+        for (0..count) |index| {
+            if (index != 0) try payload.append(allocator, ',');
+            try payload.appendSlice(allocator, "{\"key\":\"k\",\"origin\":\"https://fixture.invalid\",\"value\":\"");
+            try payload.appendSlice(allocator, &secret);
+            try payload.appendSlice(allocator, "\"}");
+        }
+        try payload.appendSlice(allocator, "]}");
+        var parsed = try std.json.parseFromSlice(std.json.Value, allocator, payload.items, .{});
+        defer parsed.deinit();
+        if (count == 15) try checkCapsuleSize(allocator, parsed.value) else try std.testing.expectError(error.InvalidCapsule, checkCapsuleSize(allocator, parsed.value));
+    }
+}
+
 test "completion erases input copies and separately unescaped credential values" {
-    const escaped = "{\"version\":1,\"id\":\"r\",\"method\":\"browser.importGrant\",\"params\":{\"provenance\":{\"channel\":\"release\",\"browser\":\"firefox\",\"extensionId\":\"omux@xoxd.ai\"},\"sourceId\":\"s\",\"adapter\":\"fixture\",\"origin\":\"https://fixture.invalid\",\"capsule\":{\"kind\":\"browser_session\",\"purpose\":\"identity_observation\",\"audience\":\"https://fixture.invalid\",\"renewalAuthority\":\"external\",\"browserBound\":false,\"capturedAt\":1000,\"cookies\":[],\"storage\":[{\"origin\":\"https://fixture.invalid\",\"key\":\"omux_fixture_state\",\"value\":\"fake\\u002dfixture\\u002dsecret\"}]}}}";
+    const escaped = "{\"version\":1,\"id\":\"r\",\"method\":\"browser.importGrant\",\"params\":{\"provenance\":{\"channel\":\"release\",\"browser\":\"firefox\",\"extensionId\":\"omux@xoxd.ai\"},\"sourceId\":\"s\",\"adapter\":\"fixture\",\"origin\":\"https://fixture.invalid\",\"capsule\":{\"kind\":\"browser_session\",\"purpose\":\"identity_observation\",\"audience\":\"https://fixture.invalid\",\"renewalAuthority\":\"external\",\"browserBound\":false,\"capturedAt\":1000,\"context\":{\"storeId\":\"fixture-store\"},\"cookies\":[],\"storage\":[{\"origin\":\"https://fixture.invalid\",\"key\":\"omux_fixture_state\",\"value\":\"fake\\u002dfixture\\u002dsecret\"}]}}}";
     var backing: [32768]u8 = @splat(0);
     var fixed = std.heap.FixedBufferAllocator.init(&backing);
     var parsed = try decodeRequest(fixed.allocator(), escaped, true, 1500);
     const owned_input = parsed.payload;
+    try std.testing.expectEqualStrings("fixture-store", parsed.validated.capsule_context.?.store_id);
     const secret = parsed.validated.capsule.?.object.get("storage").?.array.items[0].object.get("value").?.string;
     try std.testing.expectEqualStrings("fake-fixture-secret", secret);
     // Inspect while allocations are alive. Debug Allocator.free deliberately

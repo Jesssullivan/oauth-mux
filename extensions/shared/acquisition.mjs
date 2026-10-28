@@ -46,7 +46,12 @@ export async function acquireGrant({ adapter, storeId, cookies, readStorage, now
     }
   }
   const storage = adapter.storageKeys.length ? await readStorage(adapter.origin, adapter.storageKeys, { storeId, browserKind, browserContext: adapter.browserContext }) : [];
-  const capsule = { kind: "browser_session", purpose: adapter.purpose, audience: adapter.audience, renewalAuthority: adapter.renewalAuthority, browserBound: adapter.browserBound, capturedAt, cookies: exportedCookies, storage };
+  const context = { storeId, firstPartyDomain: adapter.browserContext.firefoxFirstPartyDomain };
+  if (adapter.browserContext.partition === "origin") {
+    context.partitionKey = { topLevelSite: adapter.origin };
+    if (Object.hasOwn(exportedCookies[0]?.partitionKey ?? {}, "hasCrossSiteAncestor")) context.partitionKey.hasCrossSiteAncestor = exportedCookies[0].partitionKey.hasCrossSiteAncestor;
+  }
+  const capsule = { kind: "browser_session", purpose: adapter.purpose, audience: adapter.audience, renewalAuthority: adapter.renewalAuthority, browserBound: adapter.browserBound, capturedAt, context, cookies: exportedCookies, storage };
   const expiries = exportedCookies.filter(cookie => !cookie.session).map(cookie => Math.floor(cookie.expirationDate));
   if (expiries.length) capsule.expiresAt = Math.min(...expiries);
   return validateCapsule(capsule, adapter);

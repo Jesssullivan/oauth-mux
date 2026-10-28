@@ -65,6 +65,7 @@ The [charter](product/charter.md), [user stories](product/user-stories.md),
 [recorded ADRs](decisions/README.md) elaborate the reset. The
 [lifecycle/custody contract](spec/native-lifecycle-and-custody.md),
 [native adapter contract](spec/native-adapter-contract.md),
+[browser acquisition contract](spec/browser-acquisition-contract.md),
 [threat model](security/native-account-threat-model.md),
 [service objectives](reliability/service-objectives.md),
 [operations runbook](runbooks/native-operations.md) and
