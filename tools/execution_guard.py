@@ -3267,9 +3267,47 @@ def site_development_artifact_request(args, arguments):
 
 
 def use_source_checkout():
-    workspace = os.environ.get('BUILD_WORKSPACE_DIRECTORY')
-    if workspace:
-        os.chdir(Path(workspace).resolve(strict=True))
+    workspace = Path(__file__).resolve(strict=True).parent.parent
+    declared = os.environ.get('BUILD_WORKSPACE_DIRECTORY')
+    if declared and Path(declared).resolve(strict=True) != workspace:
+        raise ValueError('executing-workspace-source-mismatch')
+    os.chdir(workspace)
+    return workspace
+
+
+def source_git(host, workspace, arguments):
+    git = immutable(Path(host['packages']['git']['out']) / 'bin' / 'git')
+    environment = {
+        'PATH': str(Path(git).parent), 'LANG': 'C', 'LC_ALL': 'C',
+        'GIT_TERMINAL_PROMPT': '0', 'GIT_CONFIG_NOSYSTEM': '1',
+        'GIT_CONFIG_GLOBAL': '/dev/null', 'GIT_CONFIG_SYSTEM': '/dev/null',
+        'GIT_ATTR_NOSYSTEM': '1', 'GIT_NO_REPLACE_OBJECTS': '1',
+        'GIT_OPTIONAL_LOCKS': '0', 'GIT_EXEC_PATH': str(Path(git).parent.parent / 'libexec/git-core'),
+    }
+    command = [git, '-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null',
+        '-c', 'credential.helper=', '-c', 'protocol.allow=never', '-C', str(workspace)] + arguments
+    result = subprocess.run(command, cwd=workspace, env=environment, stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=CONTROLLER_TIMEOUT, check=False)
+    if result.returncode:
+        raise ValueError('source-provenance-query-refused')
+    return result.stdout
+
+
+def verify_source_provenance(host, source_commit, source_dirty):
+    if not isinstance(source_commit, str) or not re.fullmatch(r'[0-9a-f]{40}', source_commit):
+        raise ValueError('source-commit-shape')
+    if source_dirty not in ('true', 'false'):
+        raise ValueError('source-dirty-shape')
+    workspace = use_source_checkout()
+    top = source_git(host, workspace, ['rev-parse', '--show-toplevel']).decode('ascii').strip()
+    if Path(top).resolve(strict=True) != workspace:
+        raise ValueError('source-checkout-root-mismatch')
+    actual = source_git(host, workspace, ['rev-parse', 'HEAD']).decode('ascii').strip()
+    if actual != source_commit:
+        raise ValueError('source-head-mismatch')
+    status = source_git(host, workspace, ['status', '--porcelain=v1', '--untracked-files=normal'])
+    if bool(status.strip()) != (source_dirty == 'true'):
+        raise ValueError('source-dirty-mismatch')
 
 
 def _main(argv, admission_resources, retirement_resources):
@@ -4177,6 +4215,8 @@ def _main(argv, admission_resources, retirement_resources):
         for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
             signal.signal(sig, interrupted)
         try:
+            if args.source_commit is not None or args.source_dirty is not None:
+                verify_source_provenance(host, args.source_commit, args.source_dirty)
             graph_sha256, graph_inputs = graph_digest(Path.cwd())
             if resident_input is not None and args.profile == resident_dispatch.SETUP_PROFILE and resident_input.metadata_output is not None:
                 resident_input.bind_metadata_output(args.source_commit, graph_sha256, closure_digest, bootstrap_digest)

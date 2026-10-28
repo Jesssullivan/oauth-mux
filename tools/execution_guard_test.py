@@ -81,25 +81,88 @@ class RetainedSDKTerminalWrapperModels(unittest.TestCase):
 
 
 class SourceCheckoutModels(unittest.TestCase):
+    def repository(self, state):
+        runfiles_root = Path(os.environ.get('TEST_SRCDIR', os.environ['RUNFILES_DIR']))
+        manifest = json.loads((runfiles_root / '+omux_nix_repository+omux_nix/native.json').read_text())
+        host = {'packages': {'git': manifest['packages']['git']}}
+        git = host['packages']['git']['out'] + '/bin/git'
+        workspace = state / 'workspace'
+        runfiles = state / 'runfiles'
+        (workspace / 'tools').mkdir(parents=True)
+        (runfiles / 'tools').mkdir(parents=True)
+        (workspace / 'BUILD.bazel').write_text('graph')
+        (workspace / 'tools' / 'role.py').write_text('declared tool source')
+        (workspace / 'tools' / 'execution_guard.py').write_text('executing source')
+        environment = {**os.environ, 'GIT_CONFIG_NOSYSTEM': '1',
+            'GIT_CONFIG_GLOBAL': '/dev/null', 'GIT_CONFIG_SYSTEM': '/dev/null'}
+        def run(*arguments):
+            return subprocess.run([git, *arguments], cwd=workspace, env=environment,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=15, check=True)
+        run('init', '--quiet')
+        run('add', 'BUILD.bazel', 'tools/role.py', 'tools/execution_guard.py')
+        run('-c', 'user.name=omux', '-c', 'user.email=omux', 'commit', '--quiet', '-m', 'initial')
+        head = run('rev-parse', 'HEAD').stdout.decode('ascii').strip()
+        for name in ('BUILD.bazel', 'tools/role.py', 'tools/execution_guard.py'):
+            (runfiles / name).symlink_to(workspace / name)
+        return workspace, runfiles, head, host
+
     def test_bazel_runfiles_root_returns_to_source_before_graph_admission(self):
         import execution_guard as guard
         with tempfile.TemporaryDirectory() as temporary:
-            state = Path(temporary)
-            workspace = state / 'workspace'
-            runfiles = state / 'runfiles'
-            (workspace / 'tools').mkdir(parents=True)
-            (runfiles / 'tools').mkdir(parents=True)
-            (workspace / 'BUILD.bazel').write_text('graph')
-            (workspace / 'tools' / 'role.py').write_text('declared tool source')
-            (runfiles / 'BUILD.bazel').symlink_to(workspace / 'BUILD.bazel')
-            (runfiles / 'tools' / 'role.py').symlink_to(workspace / 'tools' / 'role.py')
+            workspace, runfiles, head, host = self.repository(Path(temporary))
             original = Path.cwd()
             try:
                 os.chdir(runfiles)
-                with patch.dict(os.environ, {'BUILD_WORKSPACE_DIRECTORY': str(workspace)}):
-                    guard.use_source_checkout()
+                with patch.object(guard, '__file__', str(runfiles / 'tools/execution_guard.py')), \
+                        patch.dict(os.environ, {'BUILD_WORKSPACE_DIRECTORY': str(workspace)}):
+                    guard.verify_source_provenance(host, head, 'false')
                     self.assertEqual(Path.cwd(), workspace)
-                    self.assertEqual(guard.graph_digest(workspace)[1], ['BUILD.bazel', 'tools/role.py'])
+                    self.assertEqual(guard.graph_digest(workspace)[1],
+                        ['BUILD.bazel', 'tools/execution_guard.py', 'tools/role.py'])
+            finally:
+                os.chdir(original)
+
+    def test_workspace_environment_mismatch_refuses_before_chdir(self):
+        import execution_guard as guard
+        with tempfile.TemporaryDirectory() as temporary:
+            workspace, runfiles, head, host = self.repository(Path(temporary))
+            other = runfiles.parent / 'other-checkout'
+            other.mkdir()
+            original = Path.cwd()
+            try:
+                os.chdir(runfiles)
+                with patch.object(guard, '__file__', str(runfiles / 'tools/execution_guard.py')), \
+                        patch.dict(os.environ, {'BUILD_WORKSPACE_DIRECTORY': str(other)}):
+                    with self.assertRaisesRegex(ValueError, 'executing-workspace-source-mismatch'):
+                        guard.use_source_checkout()
+                    self.assertEqual(Path.cwd(), runfiles)
+            finally:
+                os.chdir(original)
+
+    def test_actual_wrong_head_is_refused(self):
+        import execution_guard as guard
+        with tempfile.TemporaryDirectory() as temporary:
+            workspace, runfiles, head, host = self.repository(Path(temporary))
+            original = Path.cwd()
+            try:
+                with patch.object(guard, '__file__', str(runfiles / 'tools/execution_guard.py')), \
+                        patch.dict(os.environ, {'BUILD_WORKSPACE_DIRECTORY': str(workspace)}):
+                    with self.assertRaisesRegex(ValueError, 'source-head-mismatch'):
+                        guard.verify_source_provenance(host, '0' * 40, 'false')
+            finally:
+                os.chdir(original)
+
+    def test_actual_dirty_source_when_declared_clean_is_refused(self):
+        import execution_guard as guard
+        with tempfile.TemporaryDirectory() as temporary:
+            workspace, runfiles, head, host = self.repository(Path(temporary))
+            (workspace / 'BUILD.bazel').write_text('changed tracked graph')
+            original = Path.cwd()
+            try:
+                with patch.object(guard, '__file__', str(runfiles / 'tools/execution_guard.py')), \
+                        patch.dict(os.environ, {'BUILD_WORKSPACE_DIRECTORY': str(workspace)}):
+                    with self.assertRaisesRegex(ValueError, 'source-dirty-mismatch'):
+                        guard.verify_source_provenance(host, head, 'false')
             finally:
                 os.chdir(original)
 
