@@ -406,6 +406,7 @@ def qualify_producer(selected, deadline, proof_inputs):
         and re.fullmatch(r"[A-Za-z0-9_.-]+", str(path)[len(prefix):-len(suffix)]) is not None)
     proof_inputs.join("program_report", path, report["sha256"], deadline)
     proof = read_json(path, report["sha256"], deadline, 65536)
+    import guard_native_acquisition_inputs_reserved as admission
     expected = {"kind": PRODUCER_KIND, "producer": SEAL_TARGET,
         "carrier_receipt_sha256": selected["carrier"]["receipt_sha256"],
         "origin_receipt_sha256": legacy.EXPORT_SHA,
@@ -413,7 +414,8 @@ def qualify_producer(selected, deadline, proof_inputs):
             "source_commit": value["source_commit"], "graph_sha256": value["graph_sha256"],
             "entry_monotonic_ns": reserved["original_entry_monotonic_ns"],
             "deadline_monotonic_ns": reserved["original_deadline_monotonic_ns"],
-            "work_cutoff_monotonic_ns": reserved["original_deadline_monotonic_ns"] - 30 * 10**9},
+            "work_cutoff_monotonic_ns": reserved["original_deadline_monotonic_ns"]
+                - admission.SEAL_CLEANUP_SECONDS * 10**9},
         "files": proof.get("files"),
         "all_four_leaves_rechecked": True, "sdk_execution_qualified": False, "metadata_qualified": False,
         "compiler_qualified": False, "runtime_qualified": False}

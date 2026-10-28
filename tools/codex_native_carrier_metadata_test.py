@@ -40,13 +40,13 @@ class CarrierMetadataModels(unittest.TestCase):
         self.report_path = self.root / "output/execroot/_main/bazel-out/k8-fastbuild/testlogs/tools"
         self.report_path /= "codex_native_sdk_carrier_seal_producer/test.outputs/sdk-private/native-sdk-carrier-producer.json"
         self.report_path.parent.mkdir(parents=True, mode=0o700)
-        self.reserved = {"original_entry_monotonic_ns": 10**9, "original_deadline_monotonic_ns": 1201 * 10**9}
+        self.reserved = {"original_entry_monotonic_ns": 10**9, "original_deadline_monotonic_ns": 3661 * 10**9}
         self.program = {"kind": consumer.PRODUCER_KIND, "producer": consumer.SEAL_TARGET,
             "carrier_receipt_sha256": "4" * 64, "origin_receipt_sha256": consumer.legacy.EXPORT_SHA,
             "producer_context": {"mode": consumer.SEAL_PROFILE, "epoch": str(self.epoch),
                 "source_commit": "a" * 40, "graph_sha256": "b" * 64,
-                "entry_monotonic_ns": 10**9, "deadline_monotonic_ns": 1201 * 10**9,
-                "work_cutoff_monotonic_ns": 1171 * 10**9},
+                "entry_monotonic_ns": 10**9, "deadline_monotonic_ns": 3661 * 10**9,
+                "work_cutoff_monotonic_ns": 3601 * 10**9},
             "files": [{"name": name, "sha256": "4" * 64, "size": 32} for name in consumer.carrier.FILES],
             "all_four_leaves_rechecked": True, "sdk_execution_qualified": False,
             "metadata_qualified": False, "compiler_qualified": False, "runtime_qualified": False}
@@ -270,6 +270,22 @@ class CarrierMetadataModels(unittest.TestCase):
         self.refresh()
         with self.assertRaises(ValueError):
             self.qualify()
+
+    def test_qualify_producer_requires_exact_sixty_second_work_reserve(self):
+        original = copy.deepcopy(self.program)
+        qualified = self.qualify()
+        context = qualified["report"]["producer_context"]
+        self.assertEqual(context["deadline_monotonic_ns"] - context["work_cutoff_monotonic_ns"],
+            60 * 10**9)
+        self.assertEqual(context["deadline_monotonic_ns"] - context["entry_monotonic_ns"],
+            3660 * 10**9)
+        for reserve in (30, 59, 61):
+            self.program = copy.deepcopy(original)
+            self.program["producer_context"]["work_cutoff_monotonic_ns"] = (
+                self.program["producer_context"]["deadline_monotonic_ns"] - reserve * 10**9)
+            self.refresh()
+            with self.subTest(reserve=reserve), self.assertRaises(ValueError):
+                self.qualify()
 
     def test_program_report_cannot_change_carrier_epoch_source_deadline_or_promote_flags(self):
         original = copy.deepcopy(self.program)
