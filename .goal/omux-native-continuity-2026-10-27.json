@@ -53,11 +53,11 @@
     "L5": {"linear": ["TIN-2720"], "state": "integrated_security_review_pass_production_disabled"},
     "L6": {"linear": ["TIN-5442"], "state": "integrated_focused_pass"},
     "L7": {"linear": ["TIN-1798", "TIN-2400", "TIN-1803", "TIN-2797"], "state": "implementation_respawned_uncommitted"},
-    "L8": {"linear": ["TIN-2077", "TIN-1824"], "state": "integrated_focused_pass"},
+    "L8": {"linear": ["TIN-2077", "TIN-1824"], "state": "blocked_attempt_attribution_and_restart_generation_repair_running"},
     "L9": {"linear": ["TIN-5341"], "state": "integrated_focused_pass"},
     "L10": {"linear": ["TIN-2050", "TIN-2805", "TIN-2806"], "state": "integrated_focused_pass"},
     "L11": {"linear": ["TIN-2040", "TIN-5342", "TIN-734", "TIN-2462", "TIN-2796"], "state": "integrated_focused_pass"},
-    "L12": {"linear": ["TIN-2057"], "state": "integrated_browser_and_native_reviews_active"}
+    "L12": {"linear": ["TIN-2057"], "state": "browser_review_pass_native_review_blocked_claude_repair_running"}
   },
   "rules": {
     "build_test_command": "nix develop --command bazelisk",
