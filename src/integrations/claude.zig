@@ -2,7 +2,6 @@
 //! Endpoint configuration does not prove live proxy continuity, native support,
 //! or transfer of the native credential writer. Those remain independent gates.
 const std = @import("std");
-const request = @import("../claude_request.zig");
 
 pub const Activation = struct {
     authenticated_proxy_available: bool = false,
@@ -129,17 +128,4 @@ test "Claude uninstall removes only the installed field and keeps later user cha
     defer parsed.deinit();
     try std.testing.expect(!parsed.value.object.get("env").?.object.contains("ANTHROPIC_BASE_URL"));
     try std.testing.expectEqualStrings("kept", parsed.value.object.get("env").?.object.get("USER_ADDED").?.string);
-}
-
-test "Claude configuration success does not activate native support" {
-    const edit = try install(std.testing.allocator, "{}", "http://127.0.0.1:7413", fixture_activation);
-    defer edit.deinit(std.testing.allocator);
-    try std.testing.expectEqual(request.Support.native_unsupported, request.support(.{
-        .protocol_version = request.protocol_version,
-        .ordinary_launch = true,
-    }));
-}
-
-test {
-    _ = request;
 }

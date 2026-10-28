@@ -653,7 +653,11 @@ zig_test(
 
 zig_test(
     name = "claude_test",
-    main = "src/integrations/claude.zig",
+    main = "src/claude_request_tests.zig",
+    srcs = ["src/claude_request.zig", "src/integrations/claude.zig", "src/request_authority.zig", "src/native_owner.zig", "src/snapshot_admission.zig", "src/paths.zig", "src/instance.zig", "src/platform/file_metadata.zig", "src/platform/peer.zig"],
+    deps = [":native_api"],
+    linkopts = ZIG_NATIVE_LINKOPTS,
+    data = ZIG_RUNTIME_DATA,
 )
 
 # The action renderer imports the same maintained catalog as `omux reference`.

@@ -2,6 +2,8 @@
 //! turn.step, but its public input only rewrites model/effort, not authorization
 //! or renewal ownership. No native or live support is implied by these fences.
 const std = @import("std");
+const authority = @import("request_authority.zig");
+const native_owner = @import("native_owner.zig");
 
 pub const protocol_version: u32 = 1;
 pub const Support = enum { native_unsupported, compatible_hook };
@@ -41,11 +43,6 @@ fn validateHandle(value: []const u8) !void {
     for (value) |byte| if (byte < 0x20 or byte == 0x7f) return error.InvalidHandle;
 }
 
-fn validateRequestId(value: []const u8) !void {
-    if (value.len == 0 or value.len > 64) return error.InvalidRequestId;
-    for (value) |byte| if (!std.ascii.isAlphanumeric(byte) and byte != '-' and byte != '_') return error.InvalidRequestId;
-}
-
 pub fn authenticateClient(expected: []const u8, presented: []const u8) !void {
     try validateSecret(expected);
     if (presented.len > 16 * 1024) return error.ClientAuthenticationFailed;
@@ -60,6 +57,7 @@ pub const Demand = struct {
     audience: []const u8,
     purpose: []const u8,
     scopes: []const []const u8,
+    /// SHA-256 of the complete normalized demand, including resource and units.
     fingerprint: []const u8,
 };
 
@@ -103,6 +101,31 @@ fn validateAccess(access: ScopedAccess, now: i64) !void {
     if (access.expires_at <= now) return error.LeaseExpired;
 }
 
+/// A future trusted dispatcher owns this only for one attempt. Binding never
+/// retains these bytes; deinit wipes them before releasing their allocation.
+pub const MaterializedAccess = struct {
+    allocator: std.mem.Allocator,
+    lease_handle: []const u8,
+    grant_generation: u64,
+    authorization: []u8,
+
+    pub fn init(allocator: std.mem.Allocator, access: ScopedAccess) !MaterializedAccess {
+        try validateSecret(access.access_authorization);
+        return .{
+            .allocator = allocator,
+            .lease_handle = access.lease_handle,
+            .grant_generation = access.grant_generation,
+            .authorization = try allocator.dupe(u8, access.access_authorization),
+        };
+    }
+
+    pub fn deinit(self: *MaterializedAccess) void {
+        std.crypto.secureZero(u8, self.authorization);
+        self.allocator.free(self.authorization);
+        self.* = undefined;
+    }
+};
+
 pub const FailureOrigin = enum { provider, transport, client, unknown };
 pub const Acceptance = enum { not_accepted, accepted, unknown };
 pub const Rejection = struct {
@@ -131,38 +154,53 @@ pub const RouteChange = struct {
     repeat_tool_execution: bool = false,
 };
 
-pub const State = enum { ready, issued, accepted, rejected, completed, abandoned, unknown };
+const RouteMetadata = struct {
+    lease_handle: []const u8,
+    account_handle: []const u8,
+    grant_generation: u64,
+    route_generation: u64,
+    demand: Demand,
+};
 
-/// One binding owns immutable native history and at most two attempts per request.
-/// Strings and credential bytes are borrowed from their authenticated channel owner.
+/// Durable app/session/request authority is shared with the native adapter.
+/// Route metadata is borrowed and contains no credential material. The actor
+/// persists each ledger mutation atomically with its native effect authority.
 pub const Binding = struct {
+    allocator: std.mem.Allocator,
+    application: []const u8,
+    session_id: []const u8,
+    binding_id: []const u8,
+    native_ref: native_owner.NativeRef,
     native: NativeCapabilities,
     expected_client_credential: []const u8,
     native_context_reconstructable: bool = false,
-    state: State = .ready,
-    request_id: ?[]const u8 = null,
-    current: ?ScopedAccess = null,
-    attempts: u2 = 0,
+    request_authority: authority.Ledger,
+    routes: std.ArrayList(RouteMetadata) = .empty,
+
+    pub fn deinit(self: *Binding) void {
+        self.request_authority.deinit();
+        self.routes.deinit(self.allocator);
+        self.* = undefined;
+    }
 
     pub fn begin(self: *Binding, client_credential: []const u8, request_id: []const u8, access: ScopedAccess, now: i64) !RouteChange {
         try authenticateClient(self.expected_client_credential, client_credential);
         if (support(self.native) != .compatible_hook) return error.NativeUnsupported;
-        if (self.state == .unknown) return error.RequestAuthorityUnknown;
-        if (self.state == .issued or self.state == .accepted) return error.RequestInProgress;
-        try validateRequestId(request_id);
-        if (self.request_id) |prior| if (std.mem.eql(u8, prior, request_id)) return error.DuplicateRequest;
+        const request_intent = self.intent(request_id, access.demand);
+        if (self.request_authority.record(request_intent.key) != null) return error.AttemptBudgetExhausted;
         try validateAccess(access, now);
-        if (self.current) |current| {
-            const same_account = std.mem.eql(u8, current.account_handle, access.account_handle);
+        _ = try self.request_authority.checkIssue(request_intent);
+        const previous = self.latestRoute();
+        const account_changed = if (previous) |current| !std.mem.eql(u8, current.account_handle, access.account_handle) else true;
+        const generation_changed = if (previous) |current| current.grant_generation != access.grant_generation or current.route_generation != access.route_generation else true;
+        if (previous) |current| {
+            const same_account = !account_changed;
             if (access.route_generation < current.route_generation or (same_account and access.grant_generation < current.grant_generation)) return error.StaleCredentialGeneration;
         }
-        const account_changed = if (self.current) |current| !std.mem.eql(u8, current.account_handle, access.account_handle) else true;
-        const generation_changed = if (self.current) |current| current.grant_generation != access.grant_generation or current.route_generation != access.route_generation else true;
         if (account_changed and !self.native_context_reconstructable) return error.NativeContextOpaque;
-        self.state = .issued;
-        self.request_id = request_id;
-        self.current = access;
-        self.attempts = 1;
+        try self.routes.ensureUnusedCapacity(self.allocator, 1);
+        _ = try self.request_authority.issue(request_intent, access.lease_handle, access.account_handle, access.expires_at);
+        self.routes.appendAssumeCapacity(metadata(access));
         return .{
             .invalidate_account_connections = account_changed or generation_changed,
             .clear_incremental_references = account_changed,
@@ -172,26 +210,30 @@ pub const Binding = struct {
 
     pub fn handoff(self: *Binding, client_credential: []const u8, request_id: []const u8, rejection: Rejection, alternate: ScopedAccess, now: i64) !RouteChange {
         try authenticateClient(self.expected_client_credential, client_credential);
-        try self.checkRequest(request_id);
-        if (self.state != .issued or self.attempts != 1) return error.UnsafeReplay;
         if (!safePreacceptance(rejection)) return error.UnprovenHandoff;
         if (!self.native_context_reconstructable) return error.NativeContextOpaque;
         try validateAccess(alternate, now);
-        const current = self.current orelse return error.InvalidTransition;
+        const current = try self.currentRoute(request_id);
         if (!sameDemand(current.demand, alternate.demand)) return error.DemandMismatch;
         if (std.mem.eql(u8, current.lease_handle, alternate.lease_handle) or
             std.mem.eql(u8, current.account_handle, alternate.account_handle) or
             alternate.route_generation <= current.route_generation) return error.InvalidAlternate;
-        self.current = alternate;
-        self.attempts = 2;
+        try self.routes.ensureUnusedCapacity(self.allocator, 1);
+        const request_intent = self.intent(request_id, current.demand);
+        _ = try self.request_authority.reportForOwner(self.application, current.lease_handle, self.native_ref, .{
+            .event = .rejected,
+            .pre_acceptance = true,
+            .response_started = false,
+            .status = rejection.status,
+        });
+        _ = try self.request_authority.issue(request_intent, alternate.lease_handle, alternate.account_handle, alternate.expires_at);
+        self.routes.appendAssumeCapacity(metadata(alternate));
         return .{};
     }
 
     pub fn accepted(self: *Binding, client_credential: []const u8, request_id: []const u8) !void {
         try authenticateClient(self.expected_client_credential, client_credential);
-        try self.checkRequest(request_id);
-        if (self.state != .issued and self.state != .accepted) return error.InvalidTransition;
-        self.state = .accepted;
+        _ = try self.report(request_id, .{ .event = .accepted });
     }
 
     pub fn responseStarted(self: *Binding, client_credential: []const u8, request_id: []const u8) !void {
@@ -202,38 +244,58 @@ pub const Binding = struct {
         try self.accepted(client_credential, request_id);
     }
 
-    pub fn rejectFinally(self: *Binding, client_credential: []const u8, request_id: []const u8) !void {
-        try authenticateClient(self.expected_client_credential, client_credential);
-        try self.checkRequest(request_id);
-        if (self.state != .issued) return error.InvalidTransition;
-        self.state = .rejected;
-    }
-
     pub fn complete(self: *Binding, client_credential: []const u8, request_id: []const u8) !void {
         try authenticateClient(self.expected_client_credential, client_credential);
-        try self.checkRequest(request_id);
-        if (self.state != .accepted) return error.InvalidTransition;
-        self.state = .completed;
+        _ = try self.report(request_id, .{ .event = .completed });
     }
 
     pub fn abandon(self: *Binding, client_credential: []const u8, request_id: []const u8) !void {
         try authenticateClient(self.expected_client_credential, client_credential);
-        try self.checkRequest(request_id);
-        if (self.state != .issued and self.state != .accepted and self.state != .unknown) return error.InvalidTransition;
-        self.state = .abandoned;
+        _ = try self.report(request_id, .{ .event = .abandoned });
     }
 
-    pub fn transportUnknown(self: *Binding, client_credential: []const u8, request_id: []const u8) !void {
-        try authenticateClient(self.expected_client_credential, client_credential);
-        try self.checkRequest(request_id);
-        if (self.state != .issued and self.state != .accepted) return error.InvalidTransition;
-        self.state = .unknown;
+    pub fn recoverAfterRestart(self: *Binding) void {
+        self.request_authority.recoverAfterRestart();
+        self.routes.clearRetainingCapacity();
     }
 
-    fn checkRequest(self: *const Binding, request_id: []const u8) !void {
-        try validateRequestId(request_id);
-        const current = self.request_id orelse return error.RequestMismatch;
-        if (!std.mem.eql(u8, current, request_id)) return error.RequestMismatch;
+    fn intent(self: *const Binding, request_id: []const u8, demand: Demand) authority.Intent {
+        return .{
+            .key = .{ .application = self.application, .session_id = self.session_id, .request_id = request_id },
+            .binding_id = self.binding_id,
+            .demand_fingerprint = demand.fingerprint,
+            .native_ref = self.native_ref,
+        };
+    }
+
+    fn metadata(access: ScopedAccess) RouteMetadata {
+        return .{
+            .lease_handle = access.lease_handle,
+            .account_handle = access.account_handle,
+            .grant_generation = access.grant_generation,
+            .route_generation = access.route_generation,
+            .demand = access.demand,
+        };
+    }
+
+    fn latestRoute(self: *const Binding) ?RouteMetadata {
+        if (self.routes.items.len == 0) return null;
+        return self.routes.items[self.routes.items.len - 1];
+    }
+
+    fn currentRoute(self: *const Binding, request_id: []const u8) !RouteMetadata {
+        const key = authority.Key{ .application = self.application, .session_id = self.session_id, .request_id = request_id };
+        const record = self.request_authority.record(key) orelse return error.RequestMismatch;
+        const attempt = if (record.alternate) |alternate| alternate else record.first;
+        for (self.routes.items) |route| if (std.mem.eql(u8, route.lease_handle, attempt.lease_handle)) return route;
+        return error.RouteMetadataUnavailable;
+    }
+
+    fn report(self: *Binding, request_id: []const u8, evidence: authority.Report) !bool {
+        const key = authority.Key{ .application = self.application, .session_id = self.session_id, .request_id = request_id };
+        const record = self.request_authority.record(key) orelse return error.RequestMismatch;
+        const attempt = if (record.alternate) |alternate| alternate else record.first;
+        return self.request_authority.reportForOwner(self.application, attempt.lease_handle, self.native_ref, evidence);
     }
 };
 
@@ -247,6 +309,13 @@ const fixture_native: NativeCapabilities = .{
     .tool_execution_fence = true,
     .account_transport_invalidation = true,
     .native_context_reconstruction = true,
+};
+const fixture_ref: native_owner.NativeRef = .{
+    .owner_id = @splat(7),
+    .adapter_epoch = 1,
+    .endpoint_generation = 1,
+    .thread_instance_generation = 1,
+    .attachment_generation = 1,
 };
 const fixture_scopes = [_][]const u8{"model:request"};
 const fixture_demand: Demand = .{
@@ -264,6 +333,10 @@ const fixture_rejection: Rejection = .{
     .tool_started = false,
     .before_native_error = true,
 };
+const lease_a: [64]u8 = @splat('a');
+const lease_b: [64]u8 = @splat('b');
+const lease_c: [64]u8 = @splat('c');
+const lease_d: [64]u8 = @splat('d');
 
 fn fixtureAccess(lease: []const u8, account: []const u8, route: u64) ScopedAccess {
     return .{
@@ -277,12 +350,27 @@ fn fixtureAccess(lease: []const u8, account: []const u8, route: u64) ScopedAcces
     };
 }
 
-fn fixtureBinding() Binding {
+fn fixtureBinding(allocator: std.mem.Allocator) Binding {
     return .{
+        .allocator = allocator,
+        .application = "claude",
+        .session_id = "native-thread",
+        .binding_id = "native-binding",
+        .native_ref = fixture_ref,
         .native = fixture_native,
         .expected_client_credential = "synthetic-local-client-credential",
         .native_context_reconstructable = true,
+        .request_authority = authority.Ledger.init(allocator, 32),
     };
+}
+
+fn restoredBinding(allocator: std.mem.Allocator, saved: authority.Snapshot) !Binding {
+    var binding = fixtureBinding(allocator);
+    errdefer binding.deinit();
+    binding.request_authority.deinit();
+    binding.request_authority = try authority.Ledger.fromSnapshot(allocator, 32, saved);
+    binding.recoverAfterRestart();
+    return binding;
 }
 
 test "installed mod shape is not a native authorization hook and renewal retirement is mandatory" {
@@ -292,66 +380,68 @@ test "installed mod shape is not a native authorization hook and renewal retirem
     var without_retirement = fixture_native;
     without_retirement.native_renewal_retired = false;
     try std.testing.expectEqual(Support.native_unsupported, support(without_retirement));
-    var binding = fixtureBinding();
+    var binding = fixtureBinding(std.testing.allocator);
+    defer binding.deinit();
     binding.native.native_renewal_retired = false;
-    try std.testing.expectError(error.NativeUnsupported, binding.begin("synthetic-local-client-credential", "request", fixtureAccess("lease", "account", 1), 0));
+    try std.testing.expectError(error.NativeUnsupported, binding.begin("synthetic-local-client-credential", "request", fixtureAccess(&lease_a, "account", 1), 0));
 }
 
 test "local authentication and scoped valid access precede request mutation" {
-    var binding = fixtureBinding();
-    try std.testing.expectError(error.ClientAuthenticationFailed, binding.begin("wrong", "request", fixtureAccess("lease", "account", 1), 0));
-    try std.testing.expectEqual(State.ready, binding.state);
-    var expired = fixtureAccess("lease", "account", 1);
+    var binding = fixtureBinding(std.testing.allocator);
+    defer binding.deinit();
+    try std.testing.expectError(error.ClientAuthenticationFailed, binding.begin("wrong", "request", fixtureAccess(&lease_a, "account", 1), 0));
+    try std.testing.expectEqual(@as(usize, 0), binding.routes.items.len);
+    var expired = fixtureAccess(&lease_a, "account", 1);
     expired.expires_at = 0;
     try std.testing.expectError(error.LeaseExpired, binding.begin("synthetic-local-client-credential", "request", expired, 0));
-    var malformed = fixtureAccess("lease", "account", 1);
+    var malformed = fixtureAccess(&lease_a, "account", 1);
     malformed.access_authorization = "contains\r\nheader-injection";
     try std.testing.expectError(error.InvalidCredential, binding.begin("synthetic-local-client-credential", "request", malformed, 0));
-    _ = try binding.begin("synthetic-local-client-credential", "request", fixtureAccess("lease", "account", 1), 0);
-    try std.testing.expectEqual(State.issued, binding.state);
-    try std.testing.expectError(error.RequestInProgress, binding.begin("synthetic-local-client-credential", "next", fixtureAccess("other", "other-account", 2), 0));
+    _ = try binding.begin("synthetic-local-client-credential", "request", fixtureAccess(&lease_a, "account", 1), 0);
+    try std.testing.expectEqual(@as(usize, 1), binding.routes.items.len);
 }
 
 test "one authenticated preacceptance alternate preserves demand and excludes rejected account" {
-    var binding = fixtureBinding();
-    _ = try binding.begin("synthetic-local-client-credential", "request", fixtureAccess("first", "account-a", 1), 0);
-    try std.testing.expectError(error.ClientAuthenticationFailed, binding.handoff("wrong", "request", fixture_rejection, fixtureAccess("second", "account-b", 2), 0));
-    try std.testing.expectEqual(@as(u2, 1), binding.attempts);
-    try std.testing.expectError(error.InvalidAlternate, binding.handoff("synthetic-local-client-credential", "request", fixture_rejection, fixtureAccess("second", "account-a", 2), 0));
-    var changed_demand = fixtureAccess("second", "account-b", 2);
+    var binding = fixtureBinding(std.testing.allocator);
+    defer binding.deinit();
+    _ = try binding.begin("synthetic-local-client-credential", "request", fixtureAccess(&lease_a, "account-a", 1), 0);
+    try std.testing.expectError(error.ClientAuthenticationFailed, binding.handoff("wrong", "request", fixture_rejection, fixtureAccess(&lease_b, "account-b", 2), 0));
+    try std.testing.expectError(error.InvalidAlternate, binding.handoff("synthetic-local-client-credential", "request", fixture_rejection, fixtureAccess(&lease_b, "account-a", 2), 0));
+    var changed_demand = fixtureAccess(&lease_b, "account-b", 2);
     changed_demand.demand.audience = "https://other.invalid";
     try std.testing.expectError(error.DemandMismatch, binding.handoff("synthetic-local-client-credential", "request", fixture_rejection, changed_demand, 0));
-    const change = try binding.handoff("synthetic-local-client-credential", "request", fixture_rejection, fixtureAccess("second", "account-b", 2), 0);
+    const change = try binding.handoff("synthetic-local-client-credential", "request", fixture_rejection, fixtureAccess(&lease_b, "account-b", 2), 0);
     try std.testing.expect(change.invalidate_account_connections and change.clear_incremental_references and change.rebuild_from_native_context);
     try std.testing.expect(!change.replay_accepted_stream and !change.repeat_tool_execution);
-    try std.testing.expectError(error.UnsafeReplay, binding.handoff("synthetic-local-client-credential", "request", fixture_rejection, fixtureAccess("third", "account-c", 3), 0));
+    try std.testing.expectError(error.AttemptBudgetExhausted, binding.handoff("synthetic-local-client-credential", "request", fixture_rejection, fixtureAccess(&lease_c, "account-c", 3), 0));
+    try std.testing.expectError(error.AttemptBudgetExhausted, binding.begin("synthetic-local-client-credential", "request", fixtureAccess(&lease_c, "account-c", 3), 0));
 }
 
 test "accepted response and tool execution permanently close substitution" {
     for ([_]bool{ false, true }) |tool| {
-        var binding = fixtureBinding();
-        _ = try binding.begin("synthetic-local-client-credential", "request", fixtureAccess("first", "account-a", 1), 0);
+        var binding = fixtureBinding(std.testing.allocator);
+        defer binding.deinit();
+        _ = try binding.begin("synthetic-local-client-credential", "request", fixtureAccess(&lease_a, "account-a", 1), 0);
         if (tool) {
             try binding.toolStarted("synthetic-local-client-credential", "request");
         } else {
             try binding.responseStarted("synthetic-local-client-credential", "request");
         }
-        try std.testing.expectError(error.UnsafeReplay, binding.handoff("synthetic-local-client-credential", "request", fixture_rejection, fixtureAccess("second", "account-b", 2), 0));
+        try std.testing.expectError(error.UnsafeReplay, binding.handoff("synthetic-local-client-credential", "request", fixture_rejection, fixtureAccess(&lease_b, "account-b", 2), 0));
         try binding.complete("synthetic-local-client-credential", "request");
-        try std.testing.expectError(error.DuplicateRequest, binding.begin("synthetic-local-client-credential", "request", fixtureAccess("third", "account-c", 3), 0));
+        try std.testing.expectError(error.AttemptBudgetExhausted, binding.begin("synthetic-local-client-credential", "request", fixtureAccess(&lease_c, "account-c", 3), 0));
     }
 }
 
-test "unknown transport and ambiguous rejection never reopen the fence" {
-    var binding = fixtureBinding();
-    _ = try binding.begin("synthetic-local-client-credential", "request", fixtureAccess("first", "account-a", 1), 0);
-    var unknown = fixture_rejection;
-    unknown.acceptance = .unknown;
-    try std.testing.expectError(error.UnprovenHandoff, binding.handoff("synthetic-local-client-credential", "request", unknown, fixtureAccess("second", "account-b", 2), 0));
-    try binding.transportUnknown("synthetic-local-client-credential", "request");
-    try std.testing.expectError(error.UnsafeReplay, binding.handoff("synthetic-local-client-credential", "request", fixture_rejection, fixtureAccess("second", "account-b", 2), 0));
-    try std.testing.expectError(error.RequestAuthorityUnknown, binding.begin("synthetic-local-client-credential", "next", fixtureAccess("third", "account-c", 3), 0));
+test "restart unknown and abandonment never recycle request authority" {
+    var binding = fixtureBinding(std.testing.allocator);
+    defer binding.deinit();
+    _ = try binding.begin("synthetic-local-client-credential", "request", fixtureAccess(&lease_a, "account-a", 1), 0);
+    binding.recoverAfterRestart();
+    try std.testing.expectError(error.RouteMetadataUnavailable, binding.handoff("synthetic-local-client-credential", "request", fixture_rejection, fixtureAccess(&lease_b, "account-b", 2), 0));
+    try std.testing.expectError(error.AttemptBudgetExhausted, binding.begin("synthetic-local-client-credential", "request", fixtureAccess(&lease_c, "account-c", 3), 0));
     try binding.abandon("synthetic-local-client-credential", "request");
+    try std.testing.expectError(error.AttemptBudgetExhausted, binding.begin("synthetic-local-client-credential", "request", fixtureAccess(&lease_c, "account-c", 3), std.math.maxInt(i64)));
 }
 
 test "only provider preacceptance rejection before native presentation is eligible" {
@@ -364,37 +454,94 @@ test "only provider preacceptance rejection before native presentation is eligib
         .{ .origin = .provider, .acceptance = .not_accepted, .status = 429, .response_started = false, .tool_started = false, .before_native_error = false },
     };
     for (mutations) |rejection| {
-        var binding = fixtureBinding();
-        _ = try binding.begin("synthetic-local-client-credential", "request", fixtureAccess("first", "account-a", 1), 0);
-        try std.testing.expectError(error.UnprovenHandoff, binding.handoff("synthetic-local-client-credential", "request", rejection, fixtureAccess("second", "account-b", 2), 0));
-        try std.testing.expectEqual(@as(u2, 1), binding.attempts);
+        var binding = fixtureBinding(std.testing.allocator);
+        defer binding.deinit();
+        _ = try binding.begin("synthetic-local-client-credential", "request", fixtureAccess(&lease_a, "account-a", 1), 0);
+        try std.testing.expectError(error.UnprovenHandoff, binding.handoff("synthetic-local-client-credential", "request", rejection, fixtureAccess(&lease_b, "account-b", 2), 0));
+        try std.testing.expect(binding.request_authority.record(binding.intent("request", fixture_demand).key).?.alternate == null);
     }
 }
 
 test "opaque native context blocks adoption and cross-account substitution" {
-    var initial = fixtureBinding();
+    var initial = fixtureBinding(std.testing.allocator);
+    defer initial.deinit();
     initial.native_context_reconstructable = false;
-    try std.testing.expectError(error.NativeContextOpaque, initial.begin("synthetic-local-client-credential", "request", fixtureAccess("first", "account-a", 1), 0));
-    var binding = fixtureBinding();
-    _ = try binding.begin("synthetic-local-client-credential", "request", fixtureAccess("first", "account-a", 1), 0);
+    try std.testing.expectError(error.NativeContextOpaque, initial.begin("synthetic-local-client-credential", "request", fixtureAccess(&lease_a, "account-a", 1), 0));
+    var binding = fixtureBinding(std.testing.allocator);
+    defer binding.deinit();
+    _ = try binding.begin("synthetic-local-client-credential", "request", fixtureAccess(&lease_a, "account-a", 1), 0);
     binding.native_context_reconstructable = false;
-    try std.testing.expectError(error.NativeContextOpaque, binding.handoff("synthetic-local-client-credential", "request", fixture_rejection, fixtureAccess("second", "account-b", 2), 0));
-    try std.testing.expectEqual(@as(u2, 1), binding.attempts);
+    try std.testing.expectError(error.NativeContextOpaque, binding.handoff("synthetic-local-client-credential", "request", fixture_rejection, fixtureAccess(&lease_b, "account-b", 2), 0));
 }
 
 test "new requests preserve native context and invalidate changed account transport" {
-    var binding = fixtureBinding();
-    const initial = try binding.begin("synthetic-local-client-credential", "request", fixtureAccess("first", "account-a", 1), 0);
+    var binding = fixtureBinding(std.testing.allocator);
+    defer binding.deinit();
+    const initial = try binding.begin("synthetic-local-client-credential", "request", fixtureAccess(&lease_a, "account-a", 1), 0);
     try std.testing.expect(initial.invalidate_account_connections and initial.clear_incremental_references and initial.rebuild_from_native_context);
     try binding.responseStarted("synthetic-local-client-credential", "request");
     try binding.complete("synthetic-local-client-credential", "request");
-    var renewed = fixtureAccess("renewed", "account-a", 2);
+    var renewed = fixtureAccess(&lease_b, "account-a", 2);
     renewed.grant_generation = 2;
     const same_account = try binding.begin("synthetic-local-client-credential", "next", renewed, 0);
     try std.testing.expect(same_account.invalidate_account_connections);
     try std.testing.expect(!same_account.clear_incremental_references and !same_account.rebuild_from_native_context);
-    try binding.rejectFinally("synthetic-local-client-credential", "next");
-    try std.testing.expectError(error.StaleCredentialGeneration, binding.begin("synthetic-local-client-credential", "stale", fixtureAccess("stale", "account-a", 1), 0));
-    const alternate = try binding.begin("synthetic-local-client-credential", "third", fixtureAccess("alternate", "account-b", 3), 0);
+    try binding.abandon("synthetic-local-client-credential", "next");
+    try std.testing.expectError(error.StaleCredentialGeneration, binding.begin("synthetic-local-client-credential", "stale", fixtureAccess(&lease_c, "account-a", 1), 0));
+    const alternate = try binding.begin("synthetic-local-client-credential", "third", fixtureAccess(&lease_d, "account-b", 3), 0);
     try std.testing.expect(alternate.invalidate_account_connections and alternate.clear_incremental_references and alternate.rebuild_from_native_context);
+}
+
+test "A B A and terminal authority cannot recycle after snapshot restart" {
+    const allocator = std.testing.allocator;
+    var binding = fixtureBinding(allocator);
+    defer binding.deinit();
+    _ = try binding.begin("synthetic-local-client-credential", "A", fixtureAccess(&lease_a, "account-a", 1), 0);
+    try binding.responseStarted("synthetic-local-client-credential", "A");
+    try binding.complete("synthetic-local-client-credential", "A");
+    _ = try binding.begin("synthetic-local-client-credential", "B", fixtureAccess(&lease_b, "account-b", 2), 0);
+    try binding.responseStarted("synthetic-local-client-credential", "B");
+    try binding.complete("synthetic-local-client-credential", "B");
+    try std.testing.expectError(error.AttemptBudgetExhausted, binding.begin("synthetic-local-client-credential", "A", fixtureAccess(&lease_c, "account-c", 3), 0));
+    var restored = try restoredBinding(allocator, binding.request_authority.snapshot());
+    defer restored.deinit();
+    try std.testing.expectError(error.AttemptBudgetExhausted, restored.begin("synthetic-local-client-credential", "A", fixtureAccess(&lease_c, "account-c", 3), 0));
+    try std.testing.expectError(error.AttemptBudgetExhausted, restored.begin("synthetic-local-client-credential", "B", fixtureAccess(&lease_c, "account-c", 3), 0));
+}
+
+test "expired abandoned request remains fenced after durable restart" {
+    const allocator = std.testing.allocator;
+    var binding = fixtureBinding(allocator);
+    defer binding.deinit();
+    var expiring = fixtureAccess(&lease_a, "account-a", 1);
+    expiring.expires_at = 1;
+    _ = try binding.begin("synthetic-local-client-credential", "request", expiring, 0);
+    try binding.abandon("synthetic-local-client-credential", "request");
+    var fresh = fixtureAccess(&lease_b, "account-b", 2);
+    fresh.expires_at = std.math.maxInt(i64);
+    try std.testing.expectError(error.AttemptBudgetExhausted, binding.begin("synthetic-local-client-credential", "request", fresh, 1000));
+    var restored = try restoredBinding(allocator, binding.request_authority.snapshot());
+    defer restored.deinit();
+    try std.testing.expectError(error.AttemptBudgetExhausted, restored.begin("synthetic-local-client-credential", "request", fresh, 1000));
+}
+
+test "native owner mismatch cannot consume durable alternate authority" {
+    var binding = fixtureBinding(std.testing.allocator);
+    defer binding.deinit();
+    _ = try binding.begin("synthetic-local-client-credential", "request", fixtureAccess(&lease_a, "account-a", 1), 0);
+    binding.native_ref.attachment_generation += 1;
+    try std.testing.expectError(error.NativeOwnerMismatch, binding.handoff("synthetic-local-client-credential", "request", fixture_rejection, fixtureAccess(&lease_b, "account-b", 2), 0));
+    try std.testing.expect(binding.request_authority.record(binding.intent("request", fixture_demand).key).?.alternate == null);
+}
+
+test "secret materialization is per attempt and binding retains metadata only" {
+    const allocator = std.testing.allocator;
+    var binding = fixtureBinding(allocator);
+    defer binding.deinit();
+    _ = try binding.begin("synthetic-local-client-credential", "request", fixtureAccess(&lease_a, "account-a", 1), 0);
+    try binding.abandon("synthetic-local-client-credential", "request");
+    try std.testing.expectEqual(@as(usize, 1), binding.routes.items.len);
+    var materialized = try MaterializedAccess.init(allocator, fixtureAccess(&lease_a, "account-a", 1));
+    try std.testing.expectEqualStrings("synthetic-access-not-a-real-credential", materialized.authorization);
+    materialized.deinit();
 }
