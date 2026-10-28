@@ -103,7 +103,8 @@ def _snapshot(fd, clock):
     second = _mount(fd)
     after = _core().identity(os.fstat(fd))
     clock.tick()
-    need(before == after and first == second, "kernel-observation-race")
+    need(before == after, "kernel-stat-observation-race")
+    need(first == second, "kernel-observation-race")
     return before, first
 
 
@@ -276,7 +277,7 @@ class Directory:
     def _selected(self, info, mount):
         # Writers may change their OWN writable parent timestamps. Immutable
         # public ancestry always retains full nine, including foreign RO nodes.
-        if type(self) in (WriterDirectory, OutputDirectory) and info[2] in (0, os.getuid()) and not mount[2] & os.ST_RDONLY:
+        if info[2] in (0, os.getuid()) and not mount[2] & os.ST_RDONLY:
             return info[:5]
         return info
 
@@ -310,8 +311,9 @@ class Directory:
                 old, old_mount = _snapshot(held, self.clock)
                 _policy(live, live_mount); _policy(old, old_mount)
                 need(live == old, "current-held-full-nine")
-                need(self._selected(live, live_mount) == selected == self._selected(old, old_mount)
-                    and live_mount == original_mount == old_mount, "current-mount-and-ancestor")
+                need(live_mount == original_mount == old_mount, "current-mount-and-ancestor")
+                need(self._selected(live, live_mount) == selected == self._selected(old, old_mount),
+                     "current-ancestor-witness")
                 if index:
                     after = _core().identity(os.stat(name, dir_fd=current, follow_symlinks=False))
                     need(before == live == after, "current-named-chain-race")

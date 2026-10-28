@@ -71,13 +71,19 @@ class PublicSdkCustodyModels(unittest.TestCase):
             owner.check()
         finally: owner.close()
 
-    def test_foreign_writable_refuses_with_real_kernel_flags_and_no_permission_argument(self):
+    def test_foreign_writable_refuses_with_real_kernel_snapshot_and_no_permission_argument(self):
         # No supplied RO bool/record can enter a constructor. The kernel call
-        # remains real; the process-UID seam is negative fixture stimulus only.
-        if self.leaf.stat().st_uid != 0 and not os.statvfs(self.path).f_flag & os.ST_RDONLY:
-            with patch.object(os, "getuid", return_value=self.leaf.stat().st_uid + 1):
-                with self.assertRaisesRegex(ValueError, "foreign-writable"):
-                    public.Directory(self.path, self.domain)
+        # remains real; foreign UID/writable-mount metadata is negative stimulus.
+        actual_snapshot = public._snapshot
+        process_uid = self.leaf.stat().st_uid + 1
+        def foreign_writable(fd, clock):
+            witness, mount = actual_snapshot(fd, clock)
+            witness[2] = process_uid + 1
+            return witness, (mount[0], mount[1], mount[2] & ~os.ST_RDONLY)
+        with patch.object(os, "getuid", return_value=process_uid), \
+                patch.object(public, "_snapshot", side_effect=foreign_writable):
+            with self.assertRaisesRegex(ValueError, "foreign-writable"):
+                public.Directory(self.path, self.domain)
         with self.assertRaises(TypeError): public.Directory(self.path, self.domain, readonly=True)
 
     def test_same_inode_current_named_writable_mount_refuses_while_old_held_remains_RO(self):
@@ -346,7 +352,6 @@ class PublicSdkCustodyModels(unittest.TestCase):
         def model_ro(fd):
             mount, filesystem, flags = actual_mount(fd)
             return mount, filesystem, flags | os.ST_RDONLY
-        if self.path.stat().st_uid == 0: return
         with patch.object(os, "getuid", return_value=self.path.stat().st_uid + 1), \
                 patch.object(public, "_mount", side_effect=model_ro):
             owner = public.Directory(self.path, self.domain)
@@ -378,7 +383,6 @@ class PublicSdkCustodyModels(unittest.TestCase):
             rows[role] = {"path": str(path), "sha256": core.sha(path.read_bytes()), "alias": alias}
         self.domain.bind_proofs({"kind": metadata.PROOF_KIND, "proofs": rows})
         selected = rows["outer_receipt"]
-        if self.path.stat().st_uid == 0: return
         actual_mount = public._mount
         def model_ro(fd):
             mount, filesystem, flags = actual_mount(fd)
