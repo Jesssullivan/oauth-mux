@@ -409,6 +409,17 @@ const OwnedRenewalFixtureExpiry = struct {
         if (try remaining(expires_at, std.Io.Clock.real.now(io)) != 0) return error.InvalidFixtureWindow;
     }
 };
+const OwnedRenewalReplayCapture = struct {
+    pending: OwnedRenewalPending,
+    keys: *transport.JwksLease,
+    completed_snapshot: ?[]u8 = null,
+    fn deinit(self: *OwnedRenewalReplayCapture, allocator: std.mem.Allocator) void {
+        self.pending.deinit();
+        self.keys.deinit();
+        if (self.completed_snapshot) |snapshot| allocator.free(snapshot);
+        self.* = undefined;
+    }
+};
 const OwnedRenewalVerifyTask = struct {
     allocator: std.mem.Allocator,
     ticket: *oauth_issue.IssuedTicket,
@@ -1279,6 +1290,8 @@ pub const Engine = struct {
     fixture_owned_renewal_dispatch_hold: bool = false,
     fixture_owned_renewal_worker_hold: bool = false,
     fixture_owned_renewal_verified_before_expiry: bool = false,
+    fixture_owned_renewal_capture_requested: bool = false,
+    fixture_owned_renewal_capture: ?OwnedRenewalReplayCapture = null,
     fixture_siwc_grant_prune_until: ?std.Io.Clock.Timestamp = null,
     fixture_owned_renewal_servers: std.ArrayList(*OwnedRenewalFixtureServers) = .empty,
     active_owned_renewal_fixture: ?*OwnedRenewalFixtureServers = null,
@@ -1489,6 +1502,7 @@ pub const Engine = struct {
         self.fresh_oauth_pending.deinit(self.allocator);
         for (self.owned_renewal_pending.items) |*pending| pending.deinit();
         self.owned_renewal_pending.deinit(self.allocator);
+        if (self.fixture_owned_renewal_capture) |*capture| capture.deinit(self.allocator);
         std.debug.assert(self.owned_renewal_tasks.items.len == 0);
         self.owned_renewal_tasks.deinit(self.allocator);
         self.fixture_owned_renewal_routes.deinit(self.allocator);
@@ -4505,7 +4519,9 @@ pub const Engine = struct {
         };
         hash.final(&digest);
         const tombstone_hex = std.fmt.bytesToHex(digest, .lower);
-        return control.success(allocator, id, .{ .revision = saved.revision, .snapshot_bytes = saved.json.len, .snapshot_sha256 = snapshot_hex[0..], .ciphertext_sha256 = hashes, .tombstone_count = count, .tombstone_sha256 = tombstone_hex[0..] });
+        const recovery_nonce = std.fmt.bytesToHex(self.db.?.checkpoint.nonce, .lower);
+        const recovery_installation = std.fmt.bytesToHex(self.db.?.checkpoint.installation, .lower);
+        return control.success(allocator, id, .{ .revision = saved.revision, .snapshot_bytes = saved.json.len, .snapshot_sha256 = snapshot_hex[0..], .ciphertext_sha256 = hashes, .tombstone_count = count, .tombstone_sha256 = tombstone_hex[0..], .recovery_sequence = self.db.?.checkpoint.sequence, .recovery_nonce = recovery_nonce[0..], .recovery_installation = recovery_installation[0..] });
     }
 
     fn applicationReadiness(self: *Engine, allocator: std.mem.Allocator, request: control.Request) ![]u8 {
@@ -4741,6 +4757,30 @@ pub const Engine = struct {
         const row = self.owned_siwc_pairs.find(pending.binding.registration_transaction) orelse return error.OAuthAuthorityChanged;
         if (row.status != .refreshing or row.renewal == null or !std.meta.eql(row.renewal.?, pending.binding.operation) or row.consent_status != .recorded or row.forget_tombstone) return error.OAuthAuthorityChanged;
         try oauth_issue.verifyCurrentOwnedRefresh(self.allocator, &self.db.?, pending.ticket);
+        try pending.fence.checkLive();
+    }
+    fn ownedRenewalSuccessorSql(self: *Engine, operation: siwc_pair.Renewal, row: *const siwc_pair.Record) !void {
+        const access = (try self.db.?.readGrantStatus(row.account_id, row.access_grant_id)) orelse return error.OAuthAuthorityChanged;
+        const refresh = (try self.db.?.readGrantStatus(row.account_id, row.refresh_grant_id)) orelse return error.OAuthAuthorityChanged;
+        const retained = (try self.db.?.readOperation(&operation.operation_id)) orelse return error.OAuthAuthorityChanged;
+        if (access.generation != operation.family_generation + 1 or refresh.generation != operation.family_generation + 1 or access.state != .ready or refresh.state != .ready or
+            access.renewal_owner != .omux or refresh.renewal_owner != .omux or retained.status != .completed or retained.generation != operation.family_generation) return error.OAuthAuthorityChanged;
+    }
+    fn ownedRenewalCompletionCurrent(self: *Engine, pending: *OwnedRenewalPending) !void {
+        if (self.stopping or self.poisoned or self.vault_locked or self.db == null) return error.OAuthAuthorityChanged;
+        try pending.fence.checkLive();
+        if (!std.meta.eql(pending.binding, try pending.ticket.renewalBinding())) return error.OAuthAuthorityChanged;
+        const row = self.owned_siwc_pairs.find(pending.binding.registration_transaction) orelse return error.OAuthAuthorityChanged;
+        if (row.status == .refreshing) return self.ownedRenewalCurrent(pending);
+        if (row.status != .ready or row.consent_status != .recorded or row.forget_tombstone or row.renewal == null or !std.mem.eql(u8, &row.renewal.?.operation_id, &pending.binding.operation.operation_id) or row.renewal.?.state != .completed or
+            row.source_generation != pending.binding.operation.source_generation or row.consent_generation != pending.binding.operation.consent_generation or row.renewal.?.forget_epoch != pending.binding.operation.forget_epoch or
+            row.family_generation != pending.binding.operation.family_generation + 1 or row.writer_generation != row.family_generation or row.access_generation != row.family_generation or row.refresh_generation != row.family_generation) return error.OAuthAuthorityChanged;
+        const operation = (try self.db.?.readOperation(&pending.binding.operation.operation_id)) orelse return error.OAuthAuthorityChanged;
+        switch (operation.status) {
+            .started => try oauth_issue.verifyCurrentOwnedRefresh(self.allocator, &self.db.?, pending.ticket),
+            .completed => try self.ownedRenewalSuccessorSql(pending.binding.operation, row),
+            .quarantined => return error.OAuthAuthorityChanged,
+        }
         try pending.fence.checkLive();
     }
     fn ownedPairTuple(self: *Engine, row: *const siwc_pair.Record) !storage.OwnedPairRotation {
@@ -5142,8 +5182,14 @@ pub const Engine = struct {
         const binding = try task.ticket.renewalBinding();
         for (self.owned_renewal_pending.items, 0..) |*pending, index| {
             if (!std.meta.eql(pending.binding.operation.operation_id, binding.operation.operation_id)) continue;
+            var capture = false;
             defer {
-                pending.deinit();
+                if (capture) {
+                    if (self.fixture_owned_renewal_capture) |*previous| previous.deinit(self.allocator);
+                    task.keys.retain();
+                    self.fixture_owned_renewal_capture = .{ .pending = pending.*, .keys = task.keys };
+                    self.fixture_owned_renewal_capture_requested = false;
+                } else pending.deinit();
                 _ = self.owned_renewal_pending.orderedRemove(index);
             }
             self.ownedRenewalCurrent(pending) catch |err| {
@@ -5162,7 +5208,9 @@ pub const Engine = struct {
                 if (self.db.?.poisoned) return err;
                 try self.restoreCommitted();
                 try self.unknownOwnedRenewal(pending, .successor_commit_failed);
+                return;
             };
+            capture = builtin.is_test and self.fixture_owned_renewal_capture_requested;
             return;
         }
         // A retired/replaced source cannot be recovered from a late worker.
@@ -5192,17 +5240,13 @@ pub const Engine = struct {
                 try current.holdOwnedRenewalFixture(binding.operation);
             }
             if (stage == .before_begin) {
-                // Before SQL mutation, authenticate the actual original intent.
-                try oauth_issue.verifyCurrentOwnedRefresh(current.allocator, &current.db.?, self.pending.ticket);
-            } else {
-                // The old metadata checkpoint cannot authenticate a proposed
-                // successor. Join exact staged SQL rows and operation instead.
-                const access = (try current.db.?.readGrantStatus(row.account_id, row.access_grant_id)) orelse return error.OAuthAuthorityChanged;
-                const refresh = (try current.db.?.readGrantStatus(row.account_id, row.refresh_grant_id)) orelse return error.OAuthAuthorityChanged;
                 const operation = (try current.db.?.readOperation(&binding.operation.operation_id)) orelse return error.OAuthAuthorityChanged;
-                if (access.generation != row.access_generation or refresh.generation != row.refresh_generation or access.state != .ready or refresh.state != .ready or
-                    access.renewal_owner != .omux or refresh.renewal_owner != .omux or operation.status != .completed or operation.generation != binding.operation.family_generation) return error.OAuthAuthorityChanged;
-            }
+                switch (operation.status) {
+                    .started => try oauth_issue.verifyCurrentOwnedRefresh(current.allocator, &current.db.?, self.pending.ticket),
+                    .completed => try current.ownedRenewalSuccessorSql(binding.operation, row),
+                    .quarantined => return error.OAuthAuthorityChanged,
+                }
+            } else try current.ownedRenewalSuccessorSql(binding.operation, row);
             var source_ok = false;
             for (current.state.sources.items) |source| if (eql(source.id, row.source_id)) {
                 source_ok = source.kind == .oauth and source.status != .disconnected and eql(source.provider, "openai_siwc") and source.authorized_at <= current.now() and
@@ -5223,7 +5267,7 @@ pub const Engine = struct {
     };
     fn commitOwnedRenewal(self: *Engine, pending: *OwnedRenewalPending, proof: *siwc_renewal.VerifiedRotation, response: *transport.OAuthResponse) !void {
         const a = self.allocator;
-        try self.ownedRenewalCurrent(pending);
+        try self.ownedRenewalCompletionCurrent(pending);
         try proof.recheck(pending.ticket, response);
         var evidence = try response.evidence(a);
         defer evidence.deinit();
@@ -5232,9 +5276,10 @@ pub const Engine = struct {
         const row = self.owned_siwc_pairs.find(pending.binding.registration_transaction) orelse return error.OAuthAuthorityChanged;
         const original_tuple = try self.ownedPairTuple(row);
         if (self.state.revision > std.math.maxInt(u64) - 2) return error.GenerationExhausted;
-        const next_generation = std.math.add(u64, row.family_generation, 1) catch return error.GenerationExhausted;
+        const next_generation = std.math.add(u64, pending.binding.operation.family_generation, 1) catch return error.GenerationExhausted;
         const activation = try proof.successorCommitment(pending.ticket);
         if (!std.crypto.timing_safe.eql([32]u8, proof.identityCommitment(), row.identity_commitment)) return error.OidcIdentityChanged;
+        if (row.status == .ready and !std.crypto.timing_safe.eql([32]u8, row.activation_commitment, activation)) return error.OAuthAuthorityChanged;
         const access_plain = try std.json.Stringify.valueAlloc(a, .{ .access_token = evidence.access_token }, .{});
         defer {
             std.crypto.secureZero(u8, access_plain);
@@ -5257,8 +5302,10 @@ pub const Engine = struct {
         access.provider_expires_at = proof.accessExpiresAt();
         refresh.generation = next_generation;
         refresh.status = .ready;
-        _ = try self.state.addGrant(access);
-        _ = try self.state.addGrant(refresh);
+        if (row.status != .ready) {
+            _ = try self.state.addGrant(access);
+            _ = try self.state.addGrant(refresh);
+        }
         row.status = .ready;
         try self.settleOwnedRenewalAccounting(&row.renewal.?, .committed_successor, .verified_successor_commit);
         row.family_generation = next_generation;
@@ -5275,7 +5322,7 @@ pub const Engine = struct {
         const nonledger = try self.nonledgerBytes();
         const snapshot = try std.json.Stringify.valueAlloc(a, self.persisted(), .{});
         defer a.free(snapshot);
-        try oauth_issue.verifyCurrentOwnedRefresh(a, &self.db.?, pending.ticket);
+        try self.ownedRenewalCompletionCurrent(pending);
         try proof.recheck(pending.ticket, response);
         try proof.matchesEvidence(pending.ticket, &evidence);
         var writer: OwnedRenewalCommitWriter = .{ .engine = self, .pending = pending, .proof = proof, .response = response, .successor_activation = activation };
@@ -6210,6 +6257,66 @@ pub const Engine = struct {
         return control.success(allocator, request.id, .{ .retired = true, .provider_request_initiated = false });
     }
 
+    fn completeOwnedRenewalFixture(self: *Engine, allocator: std.mem.Allocator, request: control.Request, channel: Channel) ![]u8 {
+        if (!builtin.is_test) return error.TestOnly;
+        if (channel != .adapter or !eql(try self.authenticate(request.params), "enrollment")) return error.WrongPurpose;
+        if (request.params != .object or request.params.object.count() != 4) return error.InvalidParams;
+        const account_id = try control.string(request.params, "account_id");
+        const Mode = enum { exact, snapshot, access, refresh, successor, advance_revision, later_revision };
+        const mode = std.meta.stringToEnum(Mode, try control.string(request.params, "mode")) orelse return error.InvalidParams;
+        const capture = if (self.fixture_owned_renewal_capture) |*value| value else return error.FixtureReplayCaptureMissing;
+        if (!eql(account_id, &capture.pending.binding.account_id)) return error.NotFound;
+        const response = capture.pending.response orelse return error.FixtureReplayCaptureMissing;
+        const proof = try siwc_renewal.verifyOwnedRotation(allocator, capture.pending.ticket, response, capture.keys);
+        defer proof.deinit();
+        if (mode == .exact) {
+            try self.commitOwnedRenewal(&capture.pending, proof, response);
+            return control.success(allocator, request.id, .{ .revision = self.revision });
+        }
+        if (mode == .advance_revision) {
+            var saved = try self.db.?.readSnapshot();
+            defer saved.deinit();
+            if (capture.completed_snapshot) |snapshot| self.allocator.free(snapshot);
+            capture.completed_snapshot = try self.allocator.dupe(u8, saved.json);
+            try self.persist(&.{});
+            return control.success(allocator, request.id, .{ .revision = self.revision });
+        }
+        const row = self.owned_siwc_pairs.find(capture.pending.binding.registration_transaction) orelse return error.OAuthAuthorityChanged;
+        const original = try self.ownedPairTuple(row);
+        var saved = try self.db.?.readSnapshot();
+        defer saved.deinit();
+        var evidence = try response.evidence(allocator);
+        defer evidence.deinit();
+        const access_plain = try std.json.Stringify.valueAlloc(allocator, .{ .access_token = evidence.access_token }, .{});
+        defer {
+            std.crypto.secureZero(u8, access_plain);
+            allocator.free(access_plain);
+        }
+        const refresh_plain = try std.json.Stringify.valueAlloc(allocator, .{ .refresh_token = evidence.refresh_token.?, .client_id = capture.pending.ticket.issuedClientId() }, .{});
+        defer {
+            std.crypto.secureZero(u8, refresh_plain);
+            allocator.free(refresh_plain);
+        }
+        var successor: storage.OwnedPairSuccessor = .{
+            .access = .{ .key_id = self.root_id.?, .account_id = row.account_id, .grant_id = row.access_grant_id, .generation = capture.pending.binding.operation.family_generation + 1, .purpose = "request", .scope = siwc_pair.resource_uri },
+            .refresh = .{ .key_id = self.root_id.?, .account_id = row.account_id, .grant_id = row.refresh_grant_id, .generation = capture.pending.binding.operation.family_generation + 1, .purpose = "renewal", .scope = siwc_pair.resource_uri },
+            .access_plaintext = access_plain,
+            .refresh_plaintext = refresh_plain,
+        };
+        const snapshot = if (mode == .snapshot) "{}" else if (mode == .later_revision) capture.completed_snapshot orelse return error.FixtureReplayCaptureMissing else saved.json;
+        if (mode == .access) successor.access_plaintext = "changed-access-result";
+        if (mode == .refresh) successor.refresh_plaintext = "changed-refresh-result";
+        if (mode == .successor) {
+            successor.access.generation += 1;
+            successor.refresh.generation += 1;
+        }
+        const activation = try proof.successorCommitment(capture.pending.ticket);
+        var writer: OwnedRenewalCommitWriter = .{ .engine = self, .pending = &capture.pending, .proof = proof, .response = response, .successor_activation = activation };
+        const guarded: storage.CommitFence = .{ .context = &writer, .check = OwnedRenewalCommitWriter.check };
+        const revision = try self.db.?.completeOwnedPairRotation(self.revision, snapshot, original, successor, &guarded);
+        return control.success(allocator, request.id, .{ .revision = revision });
+    }
+
     fn handleRequest(self: *Engine, allocator: std.mem.Allocator, request: control.Request, channel: Channel) ![]u8 {
         const method = request.method;
         const params = request.params;
@@ -6231,6 +6338,7 @@ pub const Engine = struct {
             defer url.deinit();
             return control.success(allocator, request.id, .{ .authorization_url = url.bytes, .provider_request_initiated = false, .grant_activated = false });
         }
+        if (builtin.is_test and eql(method, "fixture.siwcRenewalComplete")) return self.completeOwnedRenewalFixture(allocator, request, channel);
         if (builtin.is_test and eql(method, "fixture.siwcRenewalStart")) {
             if (channel != .adapter or !eql(try self.authenticate(params), "enrollment")) return error.WrongPurpose;
             const account_id = try control.string(params, "account_id");
@@ -15260,8 +15368,18 @@ const OwnedRenewalActorModel = struct {
     fn result(reply: *const Json) !std.json.Value {
         return control.get(reply.value, "result") orelse return error.FixtureExpectedSuccess;
     }
+    fn expectJsonEqual(expected: std.json.Value, actual: std.json.Value) !void {
+        const left = try std.json.Stringify.valueAlloc(a, expected, .{});
+        defer a.free(left);
+        const right = try std.json.Stringify.valueAlloc(a, actual, .{});
+        defer a.free(right);
+        try std.testing.expectEqualStrings(left, right);
+    }
     fn observe(current: *Engine, account: []const u8) !Json {
         return fixture(current, "fixture.siwcRenewalObserve", .{ .account_id = account });
+    }
+    fn stored(current: *Engine, row: *const siwc_pair.Record) !Json {
+        return fixture(current, "fixture.snapshotStored", .{ .grants = .{ .{ .account_id = row.account_id, .grant_id = row.access_grant_id }, .{ .account_id = row.account_id, .grant_id = row.refresh_grant_id } } });
     }
     fn measurements(current: *Engine) !siwc_pair.RenewalMeasurements {
         const reply = try call(current, "reliability.lifecycle", @as(?u8, null), .control);
@@ -16395,6 +16513,79 @@ test "actual returned renewal successor preserves finite custody and refresh win
     try std.testing.expectEqual(@as(i64, 1), control.get(value, "token_count").?.integer);
     try std.testing.expectEqual(@as(i64, 1), control.get(value, "key_count").?.integer);
     try std.testing.expect(try control.boolean(value, "wire_valid", false));
+}
+
+test "paired renewal completion replays through the real actor fence without mutation or double accounting" {
+    const M = OwnedRenewalActorModel;
+    const F = FreshOAuthActorModel;
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var directory = std.testing.tmpDir(.{});
+    defer directory.cleanup();
+    try std.testing.expectEqual(@as(c_int, 0), std.c.fchmodat(directory.dir.handle, ".", 0o700, 0));
+    const path = try directory.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(path);
+    try F.seed(path);
+    const current = try Engine.openWithKey(io, a, path, F.key);
+    defer current.deinit();
+    const admitted = try M.fixture(current, "fixture.admitSignedOssPair", .{ .subject = "renew-completion-replay" });
+    defer admitted.deinit();
+    const account = try control.string(try M.result(&admitted), "account_id");
+    var key = try M.signer();
+    defer key.deinit() catch @panic("renewal signing key cleanup failed");
+    const keys = try key.jwks();
+    defer a.free(keys);
+    var body = try M.makeBody(&key, "renew-completion-replay", .{});
+    defer body.deinit();
+    current.fixture_owned_renewal_capture_requested = true;
+    const started = try M.start(current, account, body.bytes, keys, .{ .milliseconds = 30_000 });
+    defer started.deinit();
+    _ = try M.result(&started);
+    const renewed = try M.wait(current, account, "ready", 2);
+    defer renewed.deinit();
+    try M.assertPair(try M.result(&renewed), "ready", 2, true);
+    const committed_stored = try M.stored(current, &current.owned_siwc_pairs.records.items[0]);
+    defer committed_stored.deinit();
+    const committed_revision: u64 = @intCast(control.get(try M.result(&committed_stored), "revision").?.integer);
+    const committed_counts = try M.accounting(current);
+    const exact = try M.fixture(current, "fixture.siwcRenewalComplete", .{ .account_id = account, .mode = "exact" });
+    defer exact.deinit();
+    try std.testing.expectEqual(committed_revision, @as(u64, @intCast(control.get(try M.result(&exact), "revision").?.integer)));
+    const replayed_stored = try M.stored(current, &current.owned_siwc_pairs.records.items[0]);
+    defer replayed_stored.deinit();
+    try M.expectJsonEqual(try M.result(&committed_stored), try M.result(&replayed_stored));
+    try std.testing.expectEqualDeep(committed_counts, try M.accounting(current));
+
+    for ([_][]const u8{ "snapshot", "access", "refresh", "successor" }) |mode| {
+        const conflict = try M.fixture(current, "fixture.siwcRenewalComplete", .{ .account_id = account, .mode = mode });
+        defer conflict.deinit();
+        try SiwcActorTest.refusal(&conflict, "PairRotationConflict");
+        const unchanged = try M.stored(current, &current.owned_siwc_pairs.records.items[0]);
+        defer unchanged.deinit();
+        try M.expectJsonEqual(try M.result(&committed_stored), try M.result(&unchanged));
+        try std.testing.expectEqualDeep(committed_counts, try M.accounting(current));
+    }
+    const advanced = try M.fixture(current, "fixture.siwcRenewalComplete", .{ .account_id = account, .mode = "advance_revision" });
+    defer advanced.deinit();
+    const later_revision: u64 = @intCast(control.get(try M.result(&advanced), "revision").?.integer);
+    try std.testing.expect(later_revision > committed_revision);
+    const later_stored = try M.stored(current, &current.owned_siwc_pairs.records.items[0]);
+    defer later_stored.deinit();
+    const later_conflict = try M.fixture(current, "fixture.siwcRenewalComplete", .{ .account_id = account, .mode = "later_revision" });
+    defer later_conflict.deinit();
+    try SiwcActorTest.refusal(&later_conflict, "PairRotationConflict");
+    const after_later = try M.stored(current, &current.owned_siwc_pairs.records.items[0]);
+    defer after_later.deinit();
+    try M.expectJsonEqual(try M.result(&later_stored), try M.result(&after_later));
+    try std.testing.expectEqualDeep(committed_counts, try M.accounting(current));
+    try M.expectJsonEqual(control.get(try M.result(&committed_stored), "ciphertext_sha256").?, control.get(try M.result(&after_later), "ciphertext_sha256").?);
+    const observed = try M.observe(current, account);
+    defer observed.deinit();
+    const value = try M.result(&observed);
+    try M.assertPair(value, "ready", 2, true);
+    try std.testing.expectEqual(@as(i64, 1), control.get(value, "token_count").?.integer);
+    try std.testing.expectEqual(@as(i64, 1), control.get(value, "key_count").?.integer);
+    try std.testing.expectEqualStrings("completed", try control.string(value, "renewal_state"));
 }
 
 test "public expiry status skips an expired paired candidate and serves a genuinely ready native alternative" {

@@ -2157,7 +2157,12 @@ test "rotation is owned idempotent and atomically advances ciphertext with metad
     try std.testing.expectError(error.RevisionConflict, store.completeRotation("rotation-1", 0, "{}", next, "second"));
     try std.testing.expectError(error.RotationInProgress, store.loadGrant(test_context));
     try std.testing.expectEqual(@as(u64, 3), try store.completeRotation("rotation-1", 2, "{\"generation\":2}", next, "second"));
+    const committed_checkpoint = store.checkpoint;
+    store.close();
+    store = try Store.open(std.testing.io, allocator, path, @splat(32));
+    try std.testing.expect(committed_checkpoint.eql(store.checkpoint));
     try std.testing.expectEqual(@as(u64, 3), try store.completeRotation("rotation-1", 2, "{\"generation\":2}", next, "second"));
+    try std.testing.expect(committed_checkpoint.eql(store.checkpoint));
     try std.testing.expectError(error.OperationConflict, store.completeRotation("rotation-1", 2, "{}", next, "second"));
     try std.testing.expectError(error.OperationConflict, store.completeRotation("rotation-1", 2, "{\"generation\":2}", next, "different-result"));
     try std.testing.expectEqual(RotationStatus.completed, (try store.readOperation("rotation-1")).?.status);
@@ -2584,7 +2589,7 @@ test "paired SQLite rotation commits once and replays only the exact bound resul
     const M = OwnedPairStorageModel;
     const operation: [64]u8 = @splat('1');
     const other: [64]u8 = @splat('2');
-    const pair = M.tuple(store.key_id, 1, &operation);
+    var pair = M.tuple(store.key_id, 1, &operation);
     var cookie: u8 = 0;
     const fence: CommitFence = .{ .context = &cookie, .check = M.Allow.check };
     var revision = try M.seed(&store, pair);
@@ -2593,7 +2598,7 @@ test "paired SQLite rotation commits once and replays only the exact bound resul
     try std.testing.expectError(error.PairRotationConflict, store.beginOwnedPairRotation(revision, "{}", M.tuple(store.key_id, 1, &other), &fence));
     try std.testing.expectEqual(GrantState.ready, (try store.readGrantStatus(pair.access.account_id, pair.access.grant_id)).?.state);
     try std.testing.expectError(error.RotationInProgress, store.loadGrant(pair.refresh));
-    const next = M.successor(pair);
+    var next = M.successor(pair);
     revision = try store.completeOwnedPairRotation(revision, "{\"paired\":\"completed\"}", pair, next, &fence);
     var saved = try store.readSnapshot();
     defer saved.deinit();
@@ -2605,7 +2610,16 @@ test "paired SQLite rotation commits once and replays only the exact bound resul
     defer refresh.deinit();
     try std.testing.expectEqualStrings(next.access_plaintext, access.bytes);
     try std.testing.expectEqualStrings(next.refresh_plaintext, refresh.bytes);
+    const committed_checkpoint = store.checkpoint;
+    store.close();
+    store = try Store.open(std.testing.io, a, path, @splat(91));
+    pair.access.key_id = store.key_id;
+    pair.refresh.key_id = store.key_id;
+    next.access.key_id = store.key_id;
+    next.refresh.key_id = store.key_id;
+    try std.testing.expect(committed_checkpoint.eql(store.checkpoint));
     try std.testing.expectEqual(revision, try store.completeOwnedPairRotation(revision, "{\"paired\":\"completed\"}", pair, next, &fence));
+    try std.testing.expect(committed_checkpoint.eql(store.checkpoint));
     try std.testing.expectError(error.PairRotationConflict, store.completeOwnedPairRotation(revision, "{}", pair, next, &fence));
     var changed = next;
     changed.refresh_plaintext = "{\"refresh_token\":\"synthetic-different-result\",\"client_id\":\"oaiapp_synthetic_pair\"}";
