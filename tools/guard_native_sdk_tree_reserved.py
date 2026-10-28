@@ -196,10 +196,30 @@ def projection(profile,entry,deadline,verified,resident):
 
 def ancestor_refusal(run):
     path = run / 'ancestor-refusal.json'
-    if not path.exists():
+    try:
+        before = os.stat(path,follow_symlinks=False)
+    except FileNotFoundError:
         return None
-    raw = path.read_bytes()
-    require(0 < len(raw) <= 65536)
+    fd = os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK|os.O_CLOEXEC)
+    try:
+        held = os.fstat(fd)
+        require(stat.S_ISREG(held.st_mode) and held.st_uid == os.getuid()
+            and held.st_nlink == 1 and stat.S_IMODE(held.st_mode) == 0o600
+            and 0 < held.st_size <= 65536)
+        witness = old._witness(held)
+        require(old._witness(before) == witness == old._witness(os.stat(path,follow_symlinks=False)))
+        raw = bytearray()
+        while True:
+            block = os.read(fd,65537-len(raw))
+            if not block:
+                break
+            raw.extend(block)
+            require(len(raw) <= 65536)
+        require(len(raw) == held.st_size
+            and old._witness(os.fstat(fd)) == witness
+            == old._witness(os.stat(path,follow_symlinks=False)))
+    finally:
+        os.close(fd)
     record = json.loads(raw)
     stat_fields = {'device','inode','uid','gid','mode','nlink','size','mtime_ns','ctime_ns'}
     mount_fields = {'mount_id','filesystem','flags','readonly'}

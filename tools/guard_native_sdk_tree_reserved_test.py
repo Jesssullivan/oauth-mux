@@ -818,4 +818,95 @@ class LeaseBoundaries(unittest.TestCase):
                 self.assertIs(json.loads((state/lease.name/'owner.json').read_bytes())['clean'],False)
 
 
+class AncestorRefusalReadback(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory(dir=os.environ['TEST_TMPDIR'])
+        self.addCleanup(self.temporary.cleanup)
+        self.root = Path(self.temporary.name)
+        self.run = self.root/'epoch';self.run.mkdir(mode=0o700)
+        self.path = self.run/'ancestor-refusal.json'
+        fields = {'device':1,'inode':2,'uid':3,'gid':4,'mode':5,'nlink':6,'size':7,
+            'mtime_ns':8,'ctime_ns':9}
+        mount = {'mount_id':10,'filesystem':11,'flags':12,'readonly':True}
+        self.record = {'schema_version':1,'kind':'omux-public-sdk-ancestor-refusal-v1',
+            'category':'current-ancestor-witness','role':'Directory','path':'external/input','component':'',
+            'expected':dict(fields),'expected_mount':dict(mount),'current':dict(fields),
+            'current_mount':dict(mount),'held':dict(fields),'held_mount':dict(mount),
+            'named_before':None,'named_after':None}
+        self.raw = (json.dumps(self.record,sort_keys=True)+'\n').encode()
+
+    def write(self,raw=None):
+        self.path.write_bytes(self.raw if raw is None else raw);self.path.chmod(0o600)
+        return self.path
+
+    def test_absent_valid_and_exact_64k_records(self):
+        self.assertIsNone(tree.ancestor_refusal(self.run))
+        self.write()
+        self.assertEqual(tree.ancestor_refusal(self.run),self.record)
+        exact = self.raw+b' '*(65536-len(self.raw))
+        self.assertEqual(len(exact),65536);self.write(exact)
+        self.assertEqual(tree.ancestor_refusal(self.run),self.record)
+
+    def test_symlink_never_opens_or_reads_external_content(self):
+        external = self.root/'external-canary'
+        external.write_bytes(b'external-content-must-not-be-read');external.chmod(0o600)
+        self.path.symlink_to(external)
+        actual_open,actual_read = os.open,os.read;opened=[];reads=[]
+        def acquire(path,*args,**kwargs):
+            opened.append(os.fspath(path))
+            self.assertNotEqual(os.fspath(path),os.fspath(external))
+            return actual_open(path,*args,**kwargs)
+        def read(fd,count):reads.append((fd,count));return actual_read(fd,count)
+        with patch.object(tree.os,'open',acquire),patch.object(tree.os,'read',read):
+            with self.assertRaises((OSError,ValueError)) as found:tree.ancestor_refusal(self.run)
+        self.assertEqual(opened,[os.fspath(self.path)]);self.assertEqual(reads,[])
+        self.assertNotIn('external-content-must-not-be-read',str(found.exception))
+
+    def test_foreign_owner_nonregular_hardlink_and_mode_refuse_before_read(self):
+        for kind in ('foreign','directory','fifo','hardlink','mode'):
+            with self.subTest(kind=kind),tempfile.TemporaryDirectory(dir=os.environ['TEST_TMPDIR']) as temporary:
+                run=Path(temporary);path=run/'ancestor-refusal.json'
+                if kind == 'directory':path.mkdir()
+                elif kind == 'fifo':os.mkfifo(path)
+                else:
+                    path.write_bytes(self.raw);path.chmod(0o600)
+                    if kind == 'hardlink':os.link(path,run/'second-name')
+                    elif kind == 'mode':path.chmod(0o644)
+                process_uid=os.getuid()+1 if kind == 'foreign' else os.getuid()
+                with patch.object(tree.os,'getuid',return_value=process_uid), \
+                        patch.object(tree.os,'read',wraps=os.read) as read:
+                    with self.assertRaises((OSError,ValueError)):tree.ancestor_refusal(run)
+                    read.assert_not_called()
+
+    def test_oversize_and_growth_are_bounded_and_refused(self):
+        self.write(self.raw+b' '*(65537-len(self.raw)))
+        with patch.object(tree.os,'read',wraps=os.read) as read:
+            with self.assertRaises(ValueError):tree.ancestor_refusal(self.run)
+            read.assert_not_called()
+        exact=self.raw+b' '*(65536-len(self.raw));self.write(exact)
+        actual_read=os.read;counts=[]
+        def grow(fd,count):
+            counts.append(count)
+            with self.path.open('ab') as stream:stream.write(b' ')
+            return actual_read(fd,count)
+        with patch.object(tree.os,'read',grow):
+            with self.assertRaises(ValueError):tree.ancestor_refusal(self.run)
+        self.assertEqual(counts,[65537])
+
+    def test_named_replacement_cannot_substitute_content(self):
+        self.write();actual_read=os.read;reads=[]
+        def replace(fd,count):
+            reads.append(fd)
+            block=actual_read(fd,count)
+            if len(reads) == 1:
+                self.path.rename(self.run/'held-original')
+                self.path.write_bytes(b'external-replacement-content');self.path.chmod(0o600)
+            return block
+        with patch.object(tree.os,'read',replace):
+            with self.assertRaises(ValueError) as found:tree.ancestor_refusal(self.run)
+        self.assertTrue(reads)
+        self.assertEqual((self.run/'held-original').read_bytes(),self.raw)
+        self.assertNotIn('external-replacement-content',str(found.exception))
+
+
 if __name__ == '__main__':unittest.main()
