@@ -989,6 +989,8 @@ def verify(actual, cgroup, manager='user', isolation=None, profile='standard', r
                 seed_reserved.verify_runtime(actual.get(key),runtime_seconds)
             elif profile in ('native-file-writer-source-reserved','native-file-writer-models-reserved','native-siwc-catalog-source-reserved','native-siwc-catalog-content-source-reserved','native-siwc-catalog-models-reserved','native-retained-sdk-tree-models-reserved','native-owned-history-cli-reserved','native-owned-history-ordinary-reserved'):
                 seed_reserved.verify_runtime(actual.get(key),runtime_seconds)
+            elif profile == 'native-sdk-carrier-seal-reserved':
+                seed_reserved.verify_runtime(actual.get(key),runtime_seconds)
             elif profile == 'codex-native' and native_phase2 is True:
                 from codex_native_profile import phase2_effective_runtime
                 phase2_effective_runtime(actual.get(key), runtime_seconds)
@@ -2594,7 +2596,7 @@ class RetirementBudget:
     def __init__(self, entry_ns, original_deadline_ns, *, timeout_seconds=1200,
                  clock=time.monotonic_ns, cancelled=lambda: False):
         if (type(entry_ns) is not int or entry_ns < 0 or type(original_deadline_ns) is not int
-                or type(timeout_seconds) is not int or not 1 <= timeout_seconds <= 1200):
+                or type(timeout_seconds) is not int or not 1 <= timeout_seconds <= 3660):
             raise ValueError('retirement-original-budget-refused')
         self.clock, self.cancelled = clock, cancelled
         self.entry_ns = clock()
@@ -3507,6 +3509,8 @@ def _main(argv, admission_resources, retirement_resources):
     parser.add_argument('--reuse-owned-cache', action='store_true')
     parser.add_argument('arguments', nargs=argparse.REMAINDER)
     args = parser.parse_args(argv)
+    if args.profile == 'native-sdk-carrier-seal-reserved':
+        delivery_entry_deadline_ns = delivery_entry_monotonic_ns + 3660 * 10**9
     if (args.site_reference_bundle is not None or args.site_reference_bundle_sha256 is not None) and (
             args.profile != 'site' or args.site_phase != 'reference-import'):
         raise ValueError('runtime reference selection is exclusive to site reference-import')
@@ -4554,6 +4558,8 @@ def _main(argv, admission_resources, retirement_resources):
             if reservation_selected:
                 delivery_runtime_seconds = (seed_reserved.runtime_seconds(args.profile,delivery_entry_monotonic_ns,delivery_entry_deadline_ns)
                     if args.profile in ('native-sdk-tree-producer-reserved','native-retained-sdk-tree-source-reserved') else
+                    seed_reserved.runtime_seconds(delivery_entry_monotonic_ns,delivery_entry_deadline_ns)
+                    if args.profile == 'native-sdk-carrier-seal-reserved' else
                     yoga_support.reserved_runtime if yoga_toolbar_reserved else
                     reservation_helper.runtime_seconds(delivery_entry_monotonic_ns,delivery_entry_deadline_ns)
                     if args.profile in ('native-file-writer-source-reserved','native-file-writer-models-reserved','native-siwc-catalog-source-reserved','native-siwc-catalog-content-source-reserved','native-siwc-catalog-models-reserved','native-retained-sdk-tree-models-reserved','native-owned-history-cli-reserved','native-owned-history-ordinary-reserved') else
@@ -5361,7 +5367,11 @@ def _main(argv, admission_resources, retirement_resources):
                 receipt['reserved_proc_exit_confirmation'] = (outcome if type(outcome) is str
                     and outcome in reservation_diagnostic.PROC_EXIT_OUTCOMES else 'unknown')
                 try:
-                    reservation_helper.remaining(delivery_entry_monotonic_ns,delivery_entry_deadline_ns,cleanup=True)
+                    if args.profile == 'native-sdk-carrier-seal-reserved':
+                        reservation_helper.remaining(delivery_entry_monotonic_ns,delivery_entry_deadline_ns,
+                            cleanup=True,profile=args.profile)
+                    else:
+                        reservation_helper.remaining(delivery_entry_monotonic_ns,delivery_entry_deadline_ns,cleanup=True)
                 except ValueError:
                     seed_verified_after=False
                     final_status=receipt['exit']=125
@@ -5623,6 +5633,7 @@ def _main(argv, admission_resources, retirement_resources):
                 retirement_result = retirement.retire(terminal_published=True,
                     original_entry_ns=delivery_entry_monotonic_ns,
                     original_deadline_ns=retirement_deadline_ns,
+                    timeout_seconds=3660 if args.profile == 'native-sdk-carrier-seal-reserved' else 1200,
                     cancelled=lambda: cancellation_requested or pids_cancellation is not None or primary_cancellation)
             finally:
                 retirement_active = False

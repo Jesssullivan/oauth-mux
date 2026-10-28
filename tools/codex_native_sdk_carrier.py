@@ -32,6 +32,10 @@ MAX_BYTES = sdk.MAX_BYTES
 MAX_ENTRIES = sdk.MAX_FILES
 MAX_DEPTH = 64
 FILES = ("manifest.json", "origin-receipt.json", "payload.bin", "receipt.json")
+# The measured 5GB origin and repeated proof readbacks need one bounded hour.
+GUARD_SECONDS = 3660
+WORK_SECONDS = 3600
+CLEANUP_SECONDS = GUARD_SECONDS - WORK_SECONDS
 
 
 def transport_leaf_mode(root, witness):
@@ -86,7 +90,7 @@ def absolute(value):
 class Clock:
     def __init__(self, deadline):
         need(type(deadline) in (int, float) and math.isfinite(deadline)
-             and 0 < deadline - time.monotonic() <= 1200, "original-deadline")
+             and 0 < deadline - time.monotonic() <= WORK_SECONDS, "original-deadline")
         self.deadline = deadline
         self.until_ns = None
 
@@ -97,7 +101,7 @@ class Clock:
 
     def sdk_budget(self):
         self.tick()
-        return sdk.Budget(time.time() + min(1200, self.deadline - time.monotonic()), self.tick)
+        return sdk.Budget(time.time() + min(WORK_SECONDS, self.deadline - time.monotonic()), self.tick)
 
 
 def identity(info, directory=False):
@@ -1464,7 +1468,8 @@ def producer_binding(value, deadline=None):
         need(type(value[field]) is int and value[field] > 0, "producer-clock-type")
     entry, until, work = (value[field] for field in ("entry_monotonic_ns", "deadline_monotonic_ns",
                                                    "work_cutoff_monotonic_ns"))
-    need(until - entry == 1200 * 10**9 and work == entry + 1170 * 10**9, "producer-clock-join")
+    need(until - entry == GUARD_SECONDS * 10**9 and work == entry + WORK_SECONDS * 10**9,
+         "producer-clock-join")
     if deadline is not None:
         need(deadline == work / 10**9, "producer-original-cutoff")
     return dict(value)
@@ -2092,7 +2097,7 @@ def _sdk_proof_stack(held):
 def _remaining_original_ns(clock):
     # Public diagnostic only. No Clock field is changed and no budget renewed.
     until = clock.until_ns if clock.until_ns is not None else int(clock.deadline * 10**9)
-    return max(0, min(1200 * 10**9, until - time.monotonic_ns()))
+    return max(0, min(WORK_SECONDS * 10**9, until - time.monotonic_ns()))
 
 
 def revalidate_extraction(carrier_dir, pinned_carrier_receipt_sha256, extracted_dir,
@@ -2764,8 +2769,9 @@ def main():
     parser.add_argument("--source-commit")
     parser.add_argument("--graph-sha256")
     args = parser.parse_args()
-    need(args.deadline_monotonic_ns - args.entry_monotonic_ns == 1200 * 10**9, "CLI-original-envelope")
-    deadline = (args.entry_monotonic_ns + 1170 * 10**9) / 10**9
+    need(args.deadline_monotonic_ns - args.entry_monotonic_ns == GUARD_SECONDS * 10**9,
+         "CLI-original-envelope")
+    deadline = (args.entry_monotonic_ns + WORK_SECONDS * 10**9) / 10**9
     Clock(deadline).tick()
     if args.phase == "preflight":
         need(args.origin_root is not None and args.origin_receipt_sha256 is not None
@@ -2780,7 +2786,7 @@ def main():
                        "source_commit": args.source_commit, "graph_sha256": args.graph_sha256,
                        "entry_monotonic_ns": args.entry_monotonic_ns,
                        "deadline_monotonic_ns": args.deadline_monotonic_ns,
-                       "work_cutoff_monotonic_ns": args.entry_monotonic_ns + 1170 * 10**9}
+                       "work_cutoff_monotonic_ns": args.entry_monotonic_ns + WORK_SECONDS * 10**9}
             result = seal(args.origin_root, args.origin_receipt_sha256, args.output_dir, deadline,
                           producer_context=context)
             result = publication_report(args.output_dir, sha(encoded(result)), deadline)

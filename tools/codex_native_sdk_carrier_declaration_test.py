@@ -41,12 +41,12 @@ class Context:
         self.os = SimpleNamespace(environ={
             'OMUX_SDK_CARRIER_MODE': producer.MODE,
             'OMUX_SDK_CARRIER_ENTRY_NS': str(entry),
-            'OMUX_SDK_CARRIER_DEADLINE_NS': str(entry + 1200 * 10**9),
+            'OMUX_SDK_CARRIER_DEADLINE_NS': str(entry + producer.carrier.GUARD_SECONDS * 10**9),
             'OMUX_SDK_CARRIER_EPOCH': '/srv/fast-local/jess/state/codex/omux-integrated-execution-20261005/11111111-2222-3333-4444-555555555555',
             'OMUX_SDK_CARRIER_SOURCE_COMMIT': '1' * 40,
             'OMUX_SDK_CARRIER_GRAPH_SHA256': '2' * 64})
         self.report = {'kind': 'omux-native-sdk-carrier-declaration-result-v1',
-            'entry_monotonic_ns': entry, 'deadline_monotonic_ns': entry + 1200 * 10**9,
+            'entry_monotonic_ns': entry, 'deadline_monotonic_ns': entry + producer.carrier.GUARD_SECONDS * 10**9,
             'origin_receipt_sha256': model['_ORIGIN_SHA'], 'carrier_receipt_sha256': 'a' * 64,
             'files': [{'name': name, 'sha256': 'a' * 64, 'size': 1} for name in model['_FILES']]}
         self.return_code, self.alias_leaf = 0, None
@@ -106,7 +106,9 @@ class DeclarationModels(unittest.TestCase):
         self.assertIn('-I', invocation[1])
         self.assertIn('-S', invocation[1])
         self.assertEqual(invocation[2]['environment'], self.ctx.os.environ)
-        self.assertEqual(invocation[2]['timeout'], 1170)
+        self.assertEqual(invocation[2]['timeout'], 3570)
+        self.assertEqual(self.model['_GUARD_SECONDS'], 3660)
+        self.assertEqual(self.model['_ACTION_SECONDS'] + 90, self.model['_GUARD_SECONDS'])
         self.assertEqual([item[1] for item in self.ctx.events if item[0] == 'watch'],
                          ['/repository/' + name for name in self.model['_HELPERS']])
 
@@ -197,8 +199,10 @@ class OriginalEnvelopeModels(unittest.TestCase):
         self.assertEqual(set(value), {'mode', 'epoch', 'source_commit', 'graph_sha256',
                                      'entry_monotonic_ns', 'deadline_monotonic_ns',
                                      'work_cutoff_monotonic_ns'})
-        self.assertEqual(value['work_cutoff_monotonic_ns'], entry + 1170 * 10**9)
+        self.assertEqual(value['work_cutoff_monotonic_ns'], entry + producer.carrier.WORK_SECONDS * 10**9)
         self.assertEqual(cutoff, value['work_cutoff_monotonic_ns'] / 10**9)
+        self.assertEqual((producer.carrier.GUARD_SECONDS, producer.carrier.WORK_SECONDS,
+                          producer.carrier.CLEANUP_SECONDS), (3660, 3600, 60))
         for field in model['_ENV']:
             mutated = dict(environment)
             del mutated[field]
@@ -208,26 +212,27 @@ class OriginalEnvelopeModels(unittest.TestCase):
 
     def test_large_nonround_original_integer_join_precedes_float(self):
         entry = 10000000000123457
-        deadline = entry + 1200 * 10**9
+        deadline = entry + producer.carrier.GUARD_SECONDS * 10**9
         actual = producer.original_cutoff(entry, deadline, now_ns=entry + 100)
-        self.assertEqual(actual, (deadline - 30 * 10**9) / 10**9)
+        self.assertEqual(actual, (deadline - producer.carrier.CLEANUP_SECONDS * 10**9) / 10**9)
 
     def test_late_recheck_reuses_cutoff_and_expiry_refuses(self):
         entry = 10000000000123
-        deadline = entry + 1200 * 10**9
+        deadline = entry + producer.carrier.GUARD_SECONDS * 10**9
         early = producer.original_cutoff(entry, deadline, now_ns=entry)
         self.assertEqual(early, producer.original_cutoff(entry, deadline,
-                                                       now_ns=deadline - 30 * 10**9 - 1))
+                                                       now_ns=deadline - producer.carrier.CLEANUP_SECONDS * 10**9 - 1))
         with self.assertRaisesRegex(ValueError, 'expired-envelope'):
-            producer.original_cutoff(entry, deadline, now_ns=deadline - 30 * 10**9)
+            producer.original_cutoff(entry, deadline, now_ns=deadline - producer.carrier.CLEANUP_SECONDS * 10**9)
 
     def test_incorrect_original_join_refuses(self):
         entry = 10000000000123
-        for delta in (1170 * 10**9, 1200 * 10**9 + 1):
+        for delta in (1200 * 10**9, 3570 * 10**9,
+                      producer.carrier.GUARD_SECONDS * 10**9 + 1):
             with self.assertRaisesRegex(ValueError, 'original-envelope'):
                 producer.original_cutoff(entry, entry + delta, now_ns=entry)
         with self.assertRaises(ValueError):
-            producer.original_cutoff(True, 1200 * 10**9 + 1, now_ns=1)
+            producer.original_cutoff(True, producer.carrier.GUARD_SECONDS * 10**9 + 1, now_ns=1)
 
 
 class ProducerRetentionModels(unittest.TestCase):

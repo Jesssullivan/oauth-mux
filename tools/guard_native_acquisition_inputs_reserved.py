@@ -73,12 +73,52 @@ monitor = kernel.monitor
 cleanup_retained = kernel.cleanup_retained
 release_worker = kernel.release_worker
 properties = kernel.properties
-remaining = kernel.remaining
+SEAL_GUARD_SECONDS = 3660
+SEAL_WORK_SECONDS = 3600
+SEAL_CLEANUP_SECONDS = SEAL_GUARD_SECONDS - SEAL_WORK_SECONDS
 
 
 def require(value):
     if value is not True:
         raise ValueError("native-acquisition-inputs-reservation-refused")
+
+
+def envelope(entry, deadline, profile):
+    if profile != SDK_CARRIER_SEAL:
+        return kernel.envelope(entry, deadline)
+    require(type(entry) is int and type(deadline) is int and entry > 0
+        and deadline - entry == SEAL_GUARD_SECONDS * 10**9)
+    return deadline - SEAL_CLEANUP_SECONDS * 10**9
+
+
+def remaining(entry, deadline, *, cleanup=False, profile=None):
+    if profile != SDK_CARRIER_SEAL:
+        return kernel.remaining(entry, deadline, cleanup=cleanup)
+    require(type(cleanup) is bool)
+    work = envelope(entry, deadline, profile)
+    bound = deadline if cleanup else work
+    now = kernel.time.monotonic_ns()
+    require(now >= entry)
+    left = bound - now
+    require(left > 0)
+    return left / 10**9
+
+
+def runtime_seconds(entry, deadline):
+    # The measured 5GB seal needs an hour; retain a separate cleanup minute.
+    return min(SEAL_GUARD_SECONDS,
+        int(remaining(entry, deadline, cleanup=True, profile=SDK_CARRIER_SEAL)))
+
+
+def verify_runtime(value, seconds):
+    require(type(value) is str and len(value) <= 64
+        and type(seconds) is int and 1 <= seconds <= SEAL_GUARD_SECONDS)
+    matches = list(re.finditer(r'([0-9]+(?:\.[0-9]{1,6})?)(us|ms|s|min|h)', value))
+    require(matches and ''.join(match.group(0) for match in matches) == value.replace(' ', ''))
+    scales = {'us': 1, 'ms': 1000, 's': 1000000, 'min': 60000000, 'h': 3600000000}
+    total = sum(int(float(match.group(1)) * scales[match.group(2)]) for match in matches)
+    require(0 < total <= seconds * 1000000)
+    return total
 
 
 def selected(profile, arguments):
@@ -105,7 +145,7 @@ def request(args, arguments):
 
 def command(builder, bazel, run, arguments, profile, entry, deadline, **kwargs):
     selected(profile, arguments)
-    remaining(entry, deadline)
+    remaining(entry, deadline, profile=profile)
     from guard_resident_enrollment_profile import repository_inputs
     repository_inputs(kwargs.get("repository_cache"), kwargs.get("nixpkgs_source"))
     require(kwargs.get("output_base") is None)
@@ -139,7 +179,7 @@ def command(builder, bazel, run, arguments, profile, entry, deadline, **kwargs):
     if profile in (SDK_CARRIER_SEAL, SDK_CARRIER_METADATA):
         from execution_guard import graph_digest
         from pathlib import Path
-        kernel.envelope(entry, deadline)
+        envelope(entry, deadline, profile)
         graph, _ = graph_digest(Path.cwd())
         require(type(graph) is str and re.fullmatch(r"[0-9a-f]{64}", graph) is not None
             and re.fullmatch(r"[0-9a-f]{40}", kwargs["source_commit"]) is not None)
@@ -174,7 +214,7 @@ def command(builder, bazel, run, arguments, profile, entry, deadline, **kwargs):
 
 def projection(profile, entry, deadline, verified, resident):
     require(profile in PROFILES and (verified is None or type(verified) is bool))
-    kernel.envelope(entry, deadline)
+    envelope(entry, deadline, profile)
     return {"scope": "fixed-" + profile + "-v1", "profile": profile,
         "original_entry_monotonic_ns": entry, "original_deadline_monotonic_ns": deadline,
         "verified_after_cleanup": verified, "resident": resident,

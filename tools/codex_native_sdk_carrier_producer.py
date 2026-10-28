@@ -33,9 +33,9 @@ def digest(value):
 
 def original_cutoff(entry_ns, deadline_ns, *, now_ns=None):
     need(type(entry_ns) is int and type(deadline_ns) is int and entry_ns > 0
-         and deadline_ns - entry_ns == 1200 * 10**9, 'original-envelope')
+         and deadline_ns - entry_ns == carrier.GUARD_SECONDS * 10**9, 'original-envelope')
     now_ns = time.monotonic_ns() if now_ns is None else now_ns
-    cutoff_ns = deadline_ns - 30 * 10**9
+    cutoff_ns = entry_ns + carrier.WORK_SECONDS * 10**9
     need(type(now_ns) is int and entry_ns <= now_ns < cutoff_ns, 'expired-envelope')
     return cutoff_ns / 10**9
 
@@ -48,7 +48,7 @@ def context(environ):
              'source_commit': environ.get('OMUX_SDK_CARRIER_SOURCE_COMMIT'),
              'graph_sha256': environ.get('OMUX_SDK_CARRIER_GRAPH_SHA256'),
              'entry_monotonic_ns': entry, 'deadline_monotonic_ns': deadline,
-             'work_cutoff_monotonic_ns': deadline - 30 * 10**9}
+             'work_cutoff_monotonic_ns': entry + carrier.WORK_SECONDS * 10**9}
     need(value['mode'] == MODE, 'guarded-seal-mode')
     cutoff = original_cutoff(entry, deadline)
     carrier.producer_binding(value, cutoff)

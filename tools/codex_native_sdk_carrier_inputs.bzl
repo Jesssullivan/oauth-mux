@@ -11,6 +11,10 @@ _ORIGIN_SHA = "1aa4c87d689f464e576a5c6a51b4c6350a8f0346f6b94299856d01db5147d4f0"
 _FILES = ["payload.bin", "manifest.json", "origin-receipt.json", "receipt.json"]
 _HELPERS = ["codex_native_sdk_carrier_producer.py", "codex_native_sdk_carrier.py", "codex_retained_sdk_export.py", "nar_descriptor.py"]
 _ENV = ["OMUX_SDK_CARRIER_MODE", "OMUX_SDK_CARRIER_ENTRY_NS", "OMUX_SDK_CARRIER_DEADLINE_NS", "OMUX_SDK_CARRIER_EPOCH", "OMUX_SDK_CARRIER_SOURCE_COMMIT", "OMUX_SDK_CARRIER_GRAPH_SHA256"]
+# Measured 5GB acquisition/publication work is bounded at one hour; the guard
+# retains another 60 seconds and this action leaves 30 seconds for handoff.
+_GUARD_SECONDS = 3660
+_ACTION_SECONDS = 3570
 
 def _need(value, stage):
     if not value:
@@ -60,7 +64,7 @@ def _implementation(ctx):
     _need(environment["OMUX_SDK_CARRIER_MODE"] == "native-sdk-carrier-seal-reserved", "fresh-guarded-acquisition-mode")
     entry = _integer(environment["OMUX_SDK_CARRIER_ENTRY_NS"])
     deadline = _integer(environment["OMUX_SDK_CARRIER_DEADLINE_NS"])
-    _need(entry > 0 and deadline - entry == 1200 * 1000000000, "original-envelope")
+    _need(entry > 0 and deadline - entry == _GUARD_SECONDS * 1000000000, "original-envelope")
     python = _python(ctx)
     names = []
     for label in [ctx.attr._producer] + ctx.attr._sources:
@@ -72,7 +76,7 @@ def _implementation(ctx):
     _need(sorted(names) == sorted(_HELPERS), "complete-helper-closure")
     wrapper = "import runpy,sys; directory=sys.argv.pop(1); script=sys.argv.pop(1); sys.path.insert(0,directory); sys.argv[0]=script; runpy.run_path(script,run_name='__main__')"
     ctx.report_progress("native SDK carrier: authenticating and sealing origin")
-    made = ctx.execute([python, "-I", "-S", "-c", wrapper, str(ctx.path(".")), str(ctx.path("codex_native_sdk_carrier_producer.py")), "--phase", "acquire", "--directory", str(ctx.path("."))], timeout = 1170, environment = environment)
+    made = ctx.execute([python, "-I", "-S", "-c", wrapper, str(ctx.path(".")), str(ctx.path("codex_native_sdk_carrier_producer.py")), "--phase", "acquire", "--directory", str(ctx.path("."))], timeout = _ACTION_SECONDS, environment = environment)
     _need(made.return_code == 0, "full-origin-seal")
     report = json.decode(made.stdout)
     _need(type(report) == "dict" and sorted(report.keys()) == ["carrier_receipt_sha256", "deadline_monotonic_ns", "entry_monotonic_ns", "files", "kind", "origin_receipt_sha256"] and report["kind"] == "omux-native-sdk-carrier-declaration-result-v1" and report["entry_monotonic_ns"] == entry and report["deadline_monotonic_ns"] == deadline and report["origin_receipt_sha256"] == _ORIGIN_SHA and _sha(report["carrier_receipt_sha256"]), "closed-seal-report")

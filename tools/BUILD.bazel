@@ -2830,7 +2830,9 @@ python_test(
     args = ["--phase", "qualify", "--carrier-receipt",
             "$(location @omux_native_sdk_carrier_acquisition//:carrier-private/carrier/receipt.json)"],
     env_inherit = _NATIVE_SDK_CARRIER_ENV,
-    tags = ["manual", "no-remote", "no-cache"], timeout = "long",
+    # Bazel's bounded eternal category is 3600s, matching the measured 5GB
+    # carrier work budget rather than expiring during final physical readbacks.
+    tags = ["manual", "no-remote", "no-cache"], timeout = "eternal",
     target_compatible_with = ["@platforms//os:linux", "@platforms//cpu:x86_64"],
 )
 

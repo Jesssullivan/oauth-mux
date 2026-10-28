@@ -1893,8 +1893,8 @@ class CarrierModels(unittest.TestCase):
         self.context = {"mode": "native-sdk-carrier-seal-reserved",
                         "epoch": "/srv/fast-local/jess/state/codex/omux-integrated-execution-20261005/12345678-1234-1234-1234-123456789abc",
                         "source_commit": "1" * 40, "graph_sha256": "2" * 64,
-                        "entry_monotonic_ns": entry, "deadline_monotonic_ns": entry + 1200 * 10**9,
-                        "work_cutoff_monotonic_ns": entry + 1170 * 10**9}
+                        "entry_monotonic_ns": entry, "deadline_monotonic_ns": entry + carrier.GUARD_SECONDS * 10**9,
+                        "work_cutoff_monotonic_ns": entry + carrier.WORK_SECONDS * 10**9}
         self.deadline = self.context["work_cutoff_monotonic_ns"] / 10**9
 
     @staticmethod
@@ -2587,7 +2587,7 @@ class CarrierModels(unittest.TestCase):
                 position = extract_names.index(match[1]);self.assertGreater(position,extract_position)
                 extract_position = position
                 row = (match[1],*(int(value) for value in match.groups()[1:]))
-                self.assertLessEqual(row[1],1200*10**9)
+                self.assertLessEqual(row[1],carrier.WORK_SECONDS*10**9)
                 self.assertLessEqual(row[2],carrier.MAX_ENTRIES)
                 self.assertLessEqual(row[3],carrier.MAX_BYTES)
                 self.assertLessEqual(row[4],carrier.MAX_ENTRIES)
@@ -2596,7 +2596,7 @@ class CarrierModels(unittest.TestCase):
             budget = re.fullmatch(r"sdk-carrier-budget: extraction-entry remaining_ns=([0-9]+)",line)
             if budget is not None:
                 budget_count += 1;self.assertLessEqual(budget_count,1)
-                self.assertLessEqual(int(budget[1]),1200*10**9)
+                self.assertLessEqual(int(budget[1]),carrier.WORK_SECONDS*10**9)
                 continue
             nar = re.fullmatch(r"sdk-carrier-nar: ([a-z-]+) elapsed_ns=([0-9]+) remaining_ns=([0-9]+)",line)
             self.assertIsNotNone(nar,"only closed redacted extraction/budget/NAR observations")
@@ -2604,8 +2604,8 @@ class CarrierModels(unittest.TestCase):
             if nar_position == 0:
                 nar_passes += 1;self.assertLessEqual(nar_passes,2);nar_elapsed = 0
             self.assertGreaterEqual(int(nar[2]),nar_elapsed);nar_elapsed = int(nar[2])
-            self.assertLessEqual(nar_elapsed,1200*10**9)
-            self.assertLessEqual(int(nar[3]),1200*10**9)
+            self.assertLessEqual(nar_elapsed,carrier.WORK_SECONDS*10**9)
+            self.assertLessEqual(int(nar[3]),carrier.WORK_SECONDS*10**9)
             nar_position = (nar_position+1)%len(nar_names)
             nar_count += 1;self.assertLessEqual(nar_count,16)
         self.assertLessEqual(len(rows),23)
@@ -2616,7 +2616,7 @@ class CarrierModels(unittest.TestCase):
         extract = "sdk-carrier-extract: initial-start elapsed_ns=0 copied_files=0 copied_bytes=0 created_directories=0"
         budget = "sdk-carrier-budget: extraction-entry remaining_ns=1"
         for fault in ("unexpected raw diagnostic",extract.replace("initial-start","unknown-phase"),
-                budget.replace("remaining_ns=1","remaining_ns="+str(1200*10**9+1)),budget+"\n"+budget,
+                budget.replace("remaining_ns=1","remaining_ns="+str(carrier.WORK_SECONDS*10**9+1)),budget+"\n"+budget,
                 "sdk-carrier-nar: sdk-nar-start elapsed_ns=0 remaining_ns=1",
                 "sdk-carrier-nar: namespace-start elapsed_ns=0 remaining_ns=-1",
                 "\n".join([extract]*24)):

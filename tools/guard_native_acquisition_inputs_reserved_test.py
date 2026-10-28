@@ -8,6 +8,11 @@ import guard_native_seed_plan_reserved as kernel
 import guard_native_acquisition_inputs_reserved as source
 
 
+def original_deadline(profile, entry=100*10**9):
+    seconds = source.SEAL_GUARD_SECONDS if profile == source.SDK_CARRIER_SEAL else 1200
+    return entry + seconds * 10**9
+
+
 class AdmissionModels(unittest.TestCase):
     def test_carrier_route_models_are_declared_finite_without_selected_input_envelope(self):
         expected=('//tools:guard_native_acquisition_inputs_reserved_test',
@@ -80,7 +85,7 @@ class AdmissionModels(unittest.TestCase):
         with patch.object(kernel.time,'monotonic_ns',return_value=200*10**9),patch.object(guard,'graph_digest',return_value=('b'*64,{})):
             for profile,targets in source.COHORTS.items():
                 command=source.command(guard.bazel_command,'bazel',Path('/model/epoch'),['test',*targets],
-                    profile,entry,deadline,source_commit='a'*40,source_dirty='false')
+                    profile,entry,original_deadline(profile,entry),source_commit='a'*40,source_dirty='false')
                 values=[v for v in command if v.startswith('--test_env=OMUX_NATIVE_ORDINARY_')]
                 self.assertEqual(values,(['--test_env=OMUX_NATIVE_ORDINARY_MODE='+source.ORDINARY,
                     '--test_env=OMUX_NATIVE_ORDINARY_ENTRY_NS='+str(entry),
@@ -122,7 +127,7 @@ class AdmissionModels(unittest.TestCase):
         entry=100*10**9;deadline=1300*10**9
         with patch.object(kernel.time,'monotonic_ns',return_value=200*10**9):
             result=source.command(guard.bazel_command,'bazel',Path('/model/epoch'),arguments,
-                profile,entry,deadline,source_commit='a'*40,source_dirty='false')
+                profile,entry,original_deadline(profile,entry),source_commit='a'*40,source_dirty='false')
         self.assertEqual(result[-3:],arguments[1:])
         for flag in ('--repository_disable_download','--repo_contents_cache=',
                 '--sandbox_default_allow_network=false','--remote_executor=','--remote_cache=',
@@ -171,7 +176,7 @@ class AdmissionModels(unittest.TestCase):
         with patch.object(kernel.time,'monotonic_ns',return_value=200*10**9), patch.object(guard,'graph_digest',return_value=('b'*64,{})):
             for profile,targets in source.COHORTS.items():
                 command=source.command(guard.bazel_command,'bazel',Path('/model/epoch'),
-                    ['test',*targets],profile,entry,deadline,source_commit='a'*40,source_dirty='false')
+                    ['test',*targets],profile,entry,original_deadline(profile,entry),source_commit='a'*40,source_dirty='false')
                 values=[v for v in command if v.startswith('--test_env=OMUX_NATIVE_RUNTIME_')]
                 self.assertEqual(values,(['--test_env=OMUX_NATIVE_RUNTIME_MODE='+source.RUNTIME,
                     '--test_env=OMUX_NATIVE_RUNTIME_ENTRY_NS='+str(entry),
@@ -196,7 +201,7 @@ class AdmissionModels(unittest.TestCase):
             for profile,targets in source.COHORTS.items():
                 arguments=['test',*targets]
                 command=source.command(guard.bazel_command,'bazel',Path('/model/epoch'),arguments,
-                    profile,entry,deadline,source_commit='a'*40,source_dirty='false')
+                    profile,entry,original_deadline(profile,entry),source_commit='a'*40,source_dirty='false')
                 clock_flags=[part for part in command if part.startswith('--test_env=OMUX_NATIVE_PACKAGE_')]
                 self.assertEqual(clock_flags,([
                     '--test_env=OMUX_NATIVE_PACKAGE_MODE='+source.PACKAGE,
@@ -246,25 +251,27 @@ class AdmissionModels(unittest.TestCase):
     def test_real_guard_command_fresh_offline_and_original_cutoff(self):
         for profile,targets in source.COHORTS.items():
             arguments=["test",*targets]
+            entry=100*10**9;deadline=original_deadline(profile,entry)
+            reserve=source.SEAL_CLEANUP_SECONDS if profile == source.SDK_CARRIER_SEAL else 30
             with patch.object(kernel.time,"monotonic_ns",return_value=200*10**9), patch.object(guard,"graph_digest",return_value=("b"*64,{})):
                 command=source.command(guard.bazel_command,"bazel",Path("/model/epoch"),arguments,
-                    profile,100*10**9,1300*10**9,source_commit='a'*40,source_dirty='false')
+                    profile,entry,original_deadline(profile,entry),source_commit='a'*40,source_dirty='false')
             self.assertEqual(command[-len(targets):],list(targets))
             for flag in ("--repository_disable_download","--repo_contents_cache=","--lockfile_mode=error",
                 "--sandbox_default_allow_network=false","--remote_executor=","--remote_cache=",
                 "--nocache_test_results","--output_base=/model/epoch/output-base"):
                 self.assertIn(flag,command)
             builder=Mock()
-            with patch.object(kernel.time,"monotonic_ns",return_value=1270*10**9):
+            with patch.object(kernel.time,"monotonic_ns",return_value=deadline-reserve*10**9):
                 with self.assertRaises(ValueError):
-                    source.command(builder,"bazel",Path("/model/epoch"),arguments,profile,100*10**9,1300*10**9,source_commit='a'*40,source_dirty='false')
-                self.assertEqual(source.remaining(100*10**9,1300*10**9,cleanup=True),30)
+                    source.command(builder,"bazel",Path("/model/epoch"),arguments,profile,entry,original_deadline(profile,entry),source_commit='a'*40,source_dirty='false')
+                self.assertEqual(source.remaining(entry,deadline,cleanup=True,profile=profile),reserve)
             builder.assert_not_called()
-            with patch.object(kernel.time,"monotonic_ns",return_value=1300*10**9):
-                with self.assertRaises(ValueError): source.remaining(100*10**9,1300*10**9,cleanup=True)
+            with patch.object(kernel.time,"monotonic_ns",return_value=deadline):
+                with self.assertRaises(ValueError): source.remaining(entry,deadline,cleanup=True,profile=profile)
 
     def test_shared_kernel_caps_and_projection_never_invent_input_or_sdk_proof(self):
-        for name in ("Witness","WorkloadWitness","monitor","cleanup_retained","release_worker","remaining"):
+        for name in ("Witness","WorkloadWitness","monitor","cleanup_retained","release_worker"):
             self.assertIs(getattr(source,name),getattr(kernel,name))
         caps=source.properties(guard.PROPERTIES)
         self.assertEqual((caps["MemoryMax"],caps["TasksMax"],caps["CPUQuotaPerSecUSec"]),
@@ -273,7 +280,7 @@ class AdmissionModels(unittest.TestCase):
             self.assertIn(profile,kernel.WORKLOAD_PROFILES);self.assertNotIn(profile,kernel.PROFILES)
             self.assertEqual(guard.workload_pids_observation(None,profile).expected_limit,480)
             for verified in (None,False,True):
-                value=source.projection(profile,100*10**9,1300*10**9,verified,{})
+                value=source.projection(profile,100*10**9,original_deadline(profile),verified,{})
                 self.assertIs(value['verified_after_cleanup'],verified)
                 for name in ('query_tools_qualified','metadata_qualified','sdk_qualified','schema_qualified',
                              'compiler_qualified','native_runtime_qualified','continuity_qualified',
@@ -303,9 +310,10 @@ class AdmissionModels(unittest.TestCase):
                     source.request(args, vector)
 
     def test_carrier_repository_and_test_join_same_original_clock_source_epoch(self):
-        entry, deadline = 100 * 10**9, 1300 * 10**9
+        entry = 100 * 10**9
         run = Path("/model/11111111-1111-4111-8111-111111111111")
         for profile in source.PROFILES:
+            deadline = original_deadline(profile, entry)
             with patch.object(kernel.time, "monotonic_ns", return_value=200 * 10**9), \
                     patch.object(guard, "graph_digest", return_value=("b" * 64, {})):
                 command = source.command(guard.bazel_command, "bazel", run,
@@ -329,11 +337,34 @@ class AdmissionModels(unittest.TestCase):
                 "OMUX_SDK_CARRIER_GRAPH_SHA256": "b" * 64,
             }
             self.assertEqual(actual, {"repo": expected, "test": expected})
+            seconds = source.SEAL_GUARD_SECONDS if profile == source.SDK_CARRIER_SEAL else 1200
             self.assertEqual(int(actual["repo"]["OMUX_SDK_CARRIER_DEADLINE_NS"])
-                - int(actual["repo"]["OMUX_SDK_CARRIER_ENTRY_NS"]), 1200 * 10**9)
+                - int(actual["repo"]["OMUX_SDK_CARRIER_ENTRY_NS"]), seconds * 10**9)
             for flag in ("--repo_contents_cache=", "--remote_executor=", "--remote_cache=",
                     "--nocache_test_results", "--disk_cache=", "--repository_disable_download"):
                 self.assertIn(flag, command)
+
+    def test_carrier_seal_outer_runtime_preserves_sixty_second_cleanup_margin(self):
+        entry = 100 * 10**9
+        deadline = original_deadline(source.SDK_CARRIER_SEAL, entry)
+        self.assertEqual(source.envelope(entry, deadline, source.SDK_CARRIER_SEAL),
+            entry + source.SEAL_WORK_SECONDS * 10**9)
+        with patch.object(kernel.time, "monotonic_ns", return_value=entry):
+            self.assertEqual(source.runtime_seconds(entry, deadline), 3660)
+            self.assertEqual(source.remaining(entry, deadline, cleanup=True,
+                profile=source.SDK_CARRIER_SEAL), 3660)
+        source.verify_runtime("3660s", 3660)
+        retirement = guard.RetirementBudget(entry, deadline, timeout_seconds=3660,
+            clock=lambda: entry + 3600 * 10**9)
+        self.assertEqual(retirement.original_deadline_ns, deadline)
+        self.assertEqual(retirement.deadline_ns, entry + 3660 * 10**9)
+        with patch.object(kernel.time, "monotonic_ns", return_value=entry + 3600 * 10**9):
+            self.assertEqual(source.remaining(entry, deadline, cleanup=True,
+                profile=source.SDK_CARRIER_SEAL), 60)
+            with self.assertRaises(ValueError):
+                source.remaining(entry, deadline, profile=source.SDK_CARRIER_SEAL)
+        with self.assertRaises(ValueError):
+            source.envelope(entry, entry + 1200 * 10**9, source.SDK_CARRIER_SEAL)
 
     def test_carrier_deadline_or_extra_target_refuses_before_graph_and_dispatch(self):
         for profile in (source.SDK_CARRIER_SEAL, source.SDK_CARRIER_METADATA):
