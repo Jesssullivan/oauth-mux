@@ -17,6 +17,15 @@ import time
 import uuid
 
 
+def graph_input_selected(repository, relative):
+    path = Path(relative)
+    return (path.name in {'BUILD', 'BUILD.bazel', 'MODULE.bazel', 'MODULE.bazel.lock',
+            'WORKSPACE', 'WORKSPACE.bazel', 'flake.nix', 'flake.lock', '.bazelignore',
+            '.bazelrc', '.bazelversion'}
+        or path.suffix in ('.bzl', '.nix')
+        or (relative.parts[0] == 'tools' and path.suffix in ('.py', '.json', '.patch', '.zig', '.h')))
+
+
 def graph_digest(repository):
     """Bind graph definitions/tool rule sources, leaving action data to Bazel.
 
@@ -28,9 +37,6 @@ def graph_digest(repository):
     deadline = time.monotonic() + 15
     traversed = 0
     path_bytes = 0
-    fixed = {'BUILD', 'BUILD.bazel', 'MODULE.bazel', 'MODULE.bazel.lock',
-             'WORKSPACE', 'WORKSPACE.bazel', 'flake.nix', 'flake.lock',
-             '.bazelignore', '.bazelrc', '.bazelversion'}
     output_links = {'bazel-bin', 'bazel-out', 'bazel-testlogs', 'bazel-' + repository.name}
     for directory, subdirs, files in os.walk(repository, followlinks=False):
         traversed += len(subdirs) + len(files)
@@ -50,9 +56,7 @@ def graph_digest(repository):
         for name in sorted(files):
             path = Path(directory) / name
             relative = path.relative_to(repository)
-            if (name in fixed or path.suffix in ('.bzl', '.nix')
-                    or (relative.parts[0] == 'tools' and path.suffix in
-                        ('.py', '.json', '.patch', '.zig', '.h'))):
+            if graph_input_selected(repository, relative):
                 if path.is_symlink():
                     raise ValueError('graph inputs must not be mutable external symlinks: ' + relative.as_posix())
                 selected.append(relative.as_posix())

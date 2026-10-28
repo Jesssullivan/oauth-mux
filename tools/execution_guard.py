@@ -20,7 +20,7 @@ import subprocess
 import sys
 import time
 import uuid
-from guard_cache import CacheLease, stable_fingerprint, graph_digest
+from guard_cache import CacheLease, stable_fingerprint, graph_digest, graph_input_selected
 import guard_cache
 from guard_test_evidence import capture as capture_test_evidence
 from system_mask_policy import setting as system_masks, verify_effective as verify_system_masks
@@ -3275,7 +3275,9 @@ def use_source_checkout():
     return workspace
 
 
-def source_git(host, workspace, arguments):
+def source_git(host, workspace, arguments, maximum=1024 * 1024):
+    if type(maximum) is not int or not 0 < maximum <= 16 * 1024 * 1024:
+        raise ValueError('source-provenance-read-bound')
     git = immutable(Path(host['packages']['git']['out']) / 'bin' / 'git')
     environment = {
         'PATH': str(Path(git).parent), 'LANG': 'C', 'LC_ALL': 'C',
@@ -3286,11 +3288,51 @@ def source_git(host, workspace, arguments):
     }
     command = [git, '-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null',
         '-c', 'credential.helper=', '-c', 'protocol.allow=never', '-C', str(workspace)] + arguments
-    result = subprocess.run(command, cwd=workspace, env=environment, stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=CONTROLLER_TIMEOUT, check=False)
-    if result.returncode:
-        raise ValueError('source-provenance-query-refused')
-    return result.stdout
+    process = subprocess.Popen(command, cwd=workspace, env=environment, stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    try:
+        raw = process.stdout.read(maximum + 1)
+        if len(raw) > maximum or process.stdout.read(1):
+            raise ValueError('source-provenance-read-bound')
+        if process.wait(timeout=CONTROLLER_TIMEOUT):
+            raise ValueError('source-provenance-query-refused')
+        return raw
+    except BaseException:
+        process.kill()
+        process.wait()
+        raise
+    finally:
+        process.stdout.close()
+
+
+def source_file(workspace, relative):
+    descriptor = os.open(workspace / relative, os.O_RDONLY | os.O_NOFOLLOW)
+    with os.fdopen(descriptor, 'rb') as source:
+        info = os.fstat(source.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_size > 16 * 1024 * 1024:
+            raise ValueError('source-provenance-read-bound')
+        raw = source.read(16 * 1024 * 1024 + 1)
+        if len(raw) > 16 * 1024 * 1024 or source.read(1):
+            raise ValueError('source-provenance-read-bound')
+        return raw, info
+
+
+def head_graph_inputs(host, workspace, source_commit):
+    raw = source_git(host, workspace, ['ls-tree', '-r', '-z', source_commit], maximum=16 * 1024 * 1024)
+    result = {}
+    for record in raw.split(b'\0'):
+        if not record:
+            continue
+        metadata, name = record.split(b'\t', 1)
+        mode, kind, oid = metadata.split(b' ')
+        relative = name.decode('utf-8')
+        if not graph_input_selected(workspace, Path(relative)):
+            continue
+        if (mode not in (b'100644', b'100755') or kind != b'blob'
+                or re.fullmatch(b'[0-9a-f]{40}', oid) is None):
+            raise ValueError('source-graph-index-state')
+        result[relative] = mode
+    return result
 
 
 def verify_source_provenance(host, source_commit, source_dirty):
@@ -3305,15 +3347,31 @@ def verify_source_provenance(host, source_commit, source_dirty):
     actual = source_git(host, workspace, ['rev-parse', 'HEAD']).decode('ascii').strip()
     if actual != source_commit:
         raise ValueError('source-head-mismatch')
-    if source_dirty == 'false':
-        unused, selected = graph_digest(workspace)
-        for relative in selected:
-            expected = source_git(host, workspace, ['cat-file', 'blob', source_commit + ':' + relative])
-            descriptor = os.open(workspace / relative, os.O_RDONLY | os.O_NOFOLLOW)
-            with os.fdopen(descriptor, 'rb') as source:
-                actual = source.read()
-            if actual != expected:
-                raise ValueError('source-dirty-mismatch')
+    verified = graph_digest(workspace)
+    if source_dirty == 'true':
+        return verified
+    index = head_graph_inputs(host, workspace, source_commit)
+    if set(index) != set(verified[1]):
+        raise ValueError('source-graph-inventory-mismatch')
+    total = 0
+    for relative, mode in index.items():
+        expected = source_git(host, workspace, ['cat-file', 'blob', source_commit + ':' + relative],
+            maximum=16 * 1024 * 1024)
+        total += len(expected)
+        if total > 64 * 1024 * 1024:
+            raise ValueError('source-provenance-read-bound')
+        actual, info = source_file(workspace, relative)
+        if actual != expected or bool(info.st_mode & 0o111) != (mode == b'100755'):
+            raise ValueError('source-dirty-mismatch')
+    return verified
+
+
+def admitted_source_graph(host, source_commit, source_dirty):
+    verified = verify_source_provenance(host, source_commit, source_dirty)
+    admitted = graph_digest(Path.cwd())
+    if admitted != verified:
+        raise ValueError('source-graph-verification-mismatch')
+    return admitted
 
 
 def _main(argv, admission_resources, retirement_resources):
@@ -4222,8 +4280,9 @@ def _main(argv, admission_resources, retirement_resources):
             signal.signal(sig, interrupted)
         try:
             if args.source_commit is not None or args.source_dirty is not None:
-                verify_source_provenance(host, args.source_commit, args.source_dirty)
-            graph_sha256, graph_inputs = graph_digest(Path.cwd())
+                graph_sha256, graph_inputs = admitted_source_graph(host, args.source_commit, args.source_dirty)
+            else:
+                graph_sha256, graph_inputs = graph_digest(Path.cwd())
             if resident_input is not None and args.profile == resident_dispatch.SETUP_PROFILE and resident_input.metadata_output is not None:
                 resident_input.bind_metadata_output(args.source_commit, graph_sha256, closure_digest, bootstrap_digest)
                 environment.update(resident_input.environment())

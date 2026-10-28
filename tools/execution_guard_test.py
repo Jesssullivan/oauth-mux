@@ -115,10 +115,9 @@ class SourceCheckoutModels(unittest.TestCase):
                 os.chdir(runfiles)
                 with patch.object(guard, '__file__', str(runfiles / 'tools/execution_guard.py')), \
                         patch.dict(os.environ, {'BUILD_WORKSPACE_DIRECTORY': str(workspace)}):
-                    guard.verify_source_provenance(host, head, 'false')
+                    admitted = guard.admitted_source_graph(host, head, 'false')
                     self.assertEqual(Path.cwd(), workspace)
-                    self.assertEqual(guard.graph_digest(workspace)[1],
-                        ['BUILD.bazel', 'tools/execution_guard.py', 'tools/role.py'])
+                    self.assertEqual(admitted[1], ['BUILD.bazel', 'tools/execution_guard.py', 'tools/role.py'])
             finally:
                 os.chdir(original)
 
@@ -187,6 +186,80 @@ class SourceCheckoutModels(unittest.TestCase):
                             guard.verify_source_provenance(host, head, 'false')
                 finally:
                     os.chdir(original)
+    def test_deleted_selected_input_is_refused(self):
+        import execution_guard as guard
+        with tempfile.TemporaryDirectory() as temporary:
+            workspace, runfiles, head, host = self.repository(Path(temporary))
+            (workspace / 'BUILD.bazel').unlink()
+            original = Path.cwd()
+            try:
+                with patch.object(guard, '__file__', str(runfiles / 'tools/execution_guard.py')), \
+                        patch.dict(os.environ, {'BUILD_WORKSPACE_DIRECTORY': str(workspace)}):
+                    with self.assertRaises((ValueError, FileNotFoundError)):
+                        guard.admitted_source_graph(host, head, 'false')
+            finally:
+                os.chdir(original)
+
+    def test_untracked_selected_input_is_refused(self):
+        import execution_guard as guard
+        with tempfile.TemporaryDirectory() as temporary:
+            workspace, runfiles, head, host = self.repository(Path(temporary))
+            (workspace / 'tools' / 'untracked.py').write_text('untracked graph')
+            original = Path.cwd()
+            try:
+                with patch.object(guard, '__file__', str(runfiles / 'tools/execution_guard.py')), \
+                        patch.dict(os.environ, {'BUILD_WORKSPACE_DIRECTORY': str(workspace)}):
+                    with self.assertRaisesRegex(ValueError, 'source-graph-inventory-mismatch'):
+                        guard.admitted_source_graph(host, head, 'false')
+            finally:
+                os.chdir(original)
+
+    def test_mode_only_change_is_refused(self):
+        import execution_guard as guard
+        with tempfile.TemporaryDirectory() as temporary:
+            workspace, runfiles, head, host = self.repository(Path(temporary))
+            (workspace / 'BUILD.bazel').chmod(0o755)
+            original = Path.cwd()
+            try:
+                with patch.object(guard, '__file__', str(runfiles / 'tools/execution_guard.py')), \
+                        patch.dict(os.environ, {'BUILD_WORKSPACE_DIRECTORY': str(workspace)}):
+                    with self.assertRaisesRegex(ValueError, 'source-dirty-mismatch'):
+                        guard.admitted_source_graph(host, head, 'false')
+            finally:
+                os.chdir(original)
+
+    def test_admitted_graph_must_equal_verified_graph(self):
+        import execution_guard as guard
+        with tempfile.TemporaryDirectory() as temporary:
+            workspace, runfiles, head, host = self.repository(Path(temporary))
+            verified = guard.graph_digest(workspace)
+            original = Path.cwd()
+            try:
+                with patch.object(guard, '__file__', str(runfiles / 'tools/execution_guard.py')), \
+                        patch.dict(os.environ, {'BUILD_WORKSPACE_DIRECTORY': str(workspace)}), \
+                        patch.object(guard, 'graph_digest', side_effect=[verified, ('0' * 64, [])]):
+                    with self.assertRaisesRegex(ValueError, 'source-graph-verification-mismatch'):
+                        guard.admitted_source_graph(host, head, 'false')
+            finally:
+                os.chdir(original)
+
+    def test_oversize_head_blob_read_is_bounded(self):
+        import execution_guard as guard
+        with tempfile.TemporaryDirectory() as temporary:
+            workspace, runfiles, head, host = self.repository(Path(temporary))
+            (workspace / 'tools' / 'large.py').write_bytes(b'x' * 1025)
+            environment = {**os.environ, 'GIT_CONFIG_NOSYSTEM': '1',
+                'GIT_CONFIG_GLOBAL': '/dev/null', 'GIT_CONFIG_SYSTEM': '/dev/null'}
+            git = host['packages']['git']['out'] + '/bin/git'
+            subprocess.run([git, 'add', 'tools/large.py'], cwd=workspace, env=environment, check=True)
+            subprocess.run([git, '-c', 'user.name=omux', '-c', 'user.email=omux',
+                'commit', '--quiet', '-m', 'large'], cwd=workspace, env=environment, check=True)
+            head = subprocess.run([git, 'rev-parse', 'HEAD'], cwd=workspace, env=environment,
+                stdout=subprocess.PIPE, check=True).stdout.decode('ascii').strip()
+            with patch.object(guard, '__file__', str(runfiles / 'tools/execution_guard.py')), \
+                    patch.dict(os.environ, {'BUILD_WORKSPACE_DIRECTORY': str(workspace)}):
+                with self.assertRaisesRegex(ValueError, 'source-provenance-read-bound'):
+                    guard.source_git(host, workspace, ['cat-file', 'blob', head + ':tools/large.py'], maximum=1024)
 
 
 class HomeManagerOwnedRequestModels(unittest.TestCase):
