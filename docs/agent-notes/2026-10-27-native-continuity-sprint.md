@@ -14,4 +14,12 @@ Newest source includes owned paired renewal, native-source reacquisition and SIW
 
 Sting is the bounded Linux execution host. Neo is a source/artifact review host, not a compilation route. Normal-vault unlock, provider access, attended browser consent, main merge, signing, deployment and publication remain explicit operator checkpoints.
 
-Execution follows `docs/plans/omux-native-continuity-sprint-2026-10-27.md` and `.goal/omux-native-continuity-2026-10-27.json`. No current-source build/test result is claimed by this note.
+Execution follows `docs/plans/omux-native-continuity-sprint-2026-10-27.md` and `.goal/omux-native-continuity-2026-10-27.json`.
+
+## Integration checkpoint — 2026-10-28
+
+The original checkout's current 899-entry porcelain status hashes to `2f66d20329efc6603a6f3e36a43e6bad1b5e228bd9a0bb3e69e48fd40c601ecc`, exactly matching the preserved manifest. Integration is at `3673604`; nothing has been pushed or merged to main.
+
+Reviewed Git, evidence, Codex owned-history, build/Yoga, browser lifecycle/acquisition, Linux custody/Home Manager/SIWC, Claude request-authority, and SDK custody repairs are integrated. Their focused lane results are model or synthetic evidence only. Production browser acquisition remains disabled and the SDK selector remains `UNSELECTED` while the genuine producer gate runs.
+
+The renewal and state/client lanes were respawned from their partial work. Independent integrated browser and native-adapter reviews are active. A complete integrated focused receipt and full `build //...` / `test //...` remain pending; earlier Bazel socket failures are not passing evidence. Ordinary accepted-history resume, real two-account renewal, normal-vault access, attended provider consent, and live same-process Claude/Codex handoff remain unproved and subject to their applicable operator checkpoints.
