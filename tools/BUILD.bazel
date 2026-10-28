@@ -488,7 +488,7 @@ python_test(
         "--selection-sha256-file", "$(location @omux_site_coordinator_inputs//:selection.sha256)",
         "--candidate-file", "$(location @omux_site_coordinator_inputs//:candidate.json)",
         "--site-version", "$(location @omux_site_inputs//:site_version)",
-        "--native-manifest", "/nix/store/12waya019j1aiimr0j91lpdfk145xi9i-omux-bazel-closure/native.json",
+        "--native-manifest", "/nix/store/aiw694rb56ks35nbzwvfc84pjxyjssgb-omux-bazel-closure/native.json",
         "--bootstrap-manifest", "/nix/store/j5dnm7vp4w41x7rjia61c1hd6s7yszvd-omux-bazel-bootstrap-closure/native.json",
     ],
     tags = ["manual", "no-remote", "no-cache"],

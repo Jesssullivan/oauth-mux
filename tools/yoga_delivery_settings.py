@@ -13,18 +13,15 @@ import yoga_executable_qualification as executable
 UUID = re.compile('[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}')
 INVENTORY = '2be4ecfe05837c67a7267aa216dbae683f2d44d07e96198d3475f3fbd124c7f8'
 SOURCE_RECEIPT = 'f52825eb9235da1e5c23beb51536b390ef81b1dd2ba5c604f8a6ace40b11f50a'
-# Raw registered closure bytes recorded in the exact d631 guard receipt.
-# The unchanged inventory separately records its canonical action manifest
-# as b24fb333... and the same registered object as this raw digest.
-NATIVE = '7f19ccff61a0d5981641a73ab65067eac6de77e13e146b4be06ac6b36652bd41'
+# Current locked native manifest; historical guard receipts keep their original pins.
+NATIVE = 'b2ab4ee9ac6c65c1726dc5efb39d4bf46d0607972bf36f2bcffdb2ba7619655e'
 TOOLS = {
     # execution_guard.immutable resolves this generation's python3 -> python3.13.
-    # The store root/bootstrap manifest/inventory generation remain unchanged.
     'python': '/nix/store/0r6k8xa2kgqyp3r4v2w7yrb80ma2iawm-python3-3.13.12/bin/python3.13',
     'systemd_run': '/nix/store/9rpism89x6lyjcwzzkp6kana25rs03nn-systemd-260.1/bin/systemd-run',
     'systemctl': '/nix/store/9rpism89x6lyjcwzzkp6kana25rs03nn-systemd-260.1/bin/systemctl',
     'bazel': '/nix/store/ia8gp7v2h790lwdx7a7p5clh063v0qy1-bazel-9.0.1/bin/bazel',
-    'closure': '/nix/store/12waya019j1aiimr0j91lpdfk145xi9i-omux-bazel-closure',
+    'closure': '/nix/store/aiw694rb56ks35nbzwvfc84pjxyjssgb-omux-bazel-closure',
     'bootstrap_closure': executable.BOOTSTRAP_ROOT,
     'zig_sdk': '/nix/store/vv1k6176b445ln4dphbx1k29wagrin3z-zig-sdk-0.17.0',
     'java_home': '/nix/store/siln89j8b6k5wdzw4asl69bma0k96nns-openjdk-headless-21.0.10+7',
@@ -67,7 +64,7 @@ def finite(arguments, manager, epoch, unrelated):
 
 def tools(actual, native_sha256, bootstrap_sha256):
     require(actual == TOOLS and native_sha256 == NATIVE and bootstrap_sha256 == executable.BOOTSTRAP_SHA,
-            'unchanged-d631-controller-tools-required')
+            'current-locked-controller-tools-required')
 
 def qualification(value):
     require(type(value) is dict and set(value) == QUALIFICATION_FIELDS
