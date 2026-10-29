@@ -9,6 +9,8 @@ const transport = @import("transport.zig");
 
 const anthropic_audience = "https://api.anthropic.com";
 
+extern "c" fn socketpair(domain: c_int, kind: c_int, protocol: c_int, pair: *[2]c_int) c_int;
+
 pub const Limits = struct {
     pub const header_bytes = 16 * 1024;
     pub const body_bytes = 1024 * 1024;
@@ -542,13 +544,35 @@ fn readRequest(allocator: std.mem.Allocator, io: std.Io, fd: c_int, until: std.I
     if (content_type == null or !std.ascii.eqlIgnoreCase(content_type.?, "application/json") or version == null) return error.InvalidRequest;
     const body_length = try std.fmt.parseInt(usize, length_text orelse return error.InvalidRequest, 10);
     if (body_length == 0 or body_length > Limits.body_bytes) return error.RequestTooLarge;
-    if (received.items.len != end + body_length) return error.InvalidRequest;
-    const body = try allocator.dupe(u8, received.items[end..]);
+    const request_end = std.math.add(usize, end, body_length) catch return error.RequestTooLarge;
+    const owned_version = try allocator.dupe(u8, version.?);
+    errdefer allocator.free(owned_version);
+    while (received.items.len < request_end) {
+        try waitReady(io, fd, c.POLLIN, until);
+        const count = c.recv(fd, &buffer, buffer.len, 0);
+        if (count < 0) {
+            if (std.c.errno(count) == .INTR or std.c.errno(count) == .AGAIN) continue;
+            return error.SocketFailed;
+        }
+        if (count == 0) return error.IncompleteRequest;
+        try received.appendSlice(allocator, buffer[0..@intCast(count)]);
+        if (received.items.len > request_end) return error.TrailingRequest;
+    }
+    if (received.items.len != request_end) return error.TrailingRequest;
+    while (true) {
+        const flags = if (@hasDecl(c, "MSG_DONTWAIT")) c.MSG_DONTWAIT else 0;
+        const extra = c.recv(fd, &buffer, 1, flags);
+        if (extra > 0) return error.TrailingRequest;
+        if (extra == 0) break;
+        if (std.c.errno(extra) == .INTR) continue;
+        if (std.c.errno(extra) == .AGAIN) break;
+        return error.SocketFailed;
+    }
+    const body = try allocator.dupe(u8, received.items[end..request_end]);
     errdefer {
         std.crypto.secureZero(u8, body);
         allocator.free(body);
     }
-    const owned_version = try allocator.dupe(u8, version.?);
     return .{ .body = body, .anthropic_version = owned_version, .session_id = session_id, .request_id = request_id };
 }
 
@@ -694,7 +718,6 @@ pub const Server = struct {
 };
 
 pub fn start(io: std.Io, allocator: std.mem.Allocator, dispatcher: Dispatcher, capability: [64]u8, port: u16) !*Server {
-    if (port == 0) return error.InvalidEndpoint;
     const self = try allocator.create(Server);
     errdefer allocator.destroy(self);
     const listener = try listenLoopback(port);
@@ -740,4 +763,165 @@ test "account-bound prompt cache and file references fail before demand admissio
     }) |body| {
         try std.testing.expectError(error.AccountBoundReference, parseDemand(std.testing.allocator, body));
     }
+}
+
+const SocketFixture = struct {
+    pair: [2]c_int,
+
+    fn init() !SocketFixture {
+        var pair: [2]c_int = undefined;
+        if (socketpair(c.AF_UNIX, c.SOCK_STREAM, 0, &pair) != 0) return error.SocketFailed;
+        errdefer {
+            _ = c.close(pair[0]);
+            _ = c.close(pair[1]);
+        }
+        try nonblocking(pair[0]);
+        try nonblocking(pair[1]);
+        return .{ .pair = pair };
+    }
+
+    fn deinit(self: *SocketFixture) void {
+        for (self.pair) |fd| {
+            if (fd >= 0) _ = c.close(fd);
+        }
+    }
+};
+
+const FragmentWriter = struct {
+    fd: c_int,
+    fragments: []const []const u8,
+    failure: ?anyerror = null,
+
+    fn run(self: *FragmentWriter) void {
+        for (self.fragments, 0..) |fragment, index| {
+            const until: std.Io.Clock.Timestamp = .fromNow(std.testing.io, .{ .clock = .awake, .raw = .fromSeconds(2) });
+            writeBytes(std.testing.io, self.fd, fragment, until) catch |err| {
+                self.failure = err;
+                return;
+            };
+            if (index + 1 != self.fragments.len) std.testing.io.sleep(.fromMilliseconds(10), .awake) catch |err| {
+                self.failure = err;
+                return;
+            };
+        }
+    }
+};
+
+fn readSocketRequest(fragments: []const []const u8, expected: []const u8, session_id: []const u8, request_id: []const u8) !Request {
+    var fixture = try SocketFixture.init();
+    defer fixture.deinit();
+    var writer: FragmentWriter = .{ .fd = fixture.pair[0], .fragments = fragments };
+    const thread = try std.Thread.spawn(.{}, FragmentWriter.run, .{&writer});
+    const result = readRequest(std.testing.allocator, std.testing.io, fixture.pair[1], .fromNow(std.testing.io, .{ .clock = .awake, .raw = .fromSeconds(3) }), expected, session_id, request_id);
+    thread.join();
+    if (writer.failure) |failure| return failure;
+    return result;
+}
+
+fn testHeader(allocator: std.mem.Allocator, credential: []const u8, body_length: usize) ![]u8 {
+    return std.fmt.allocPrint(allocator, "POST /v1/messages HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {s}\r\nanthropic-version: 2023-06-01\r\nContent-Type: application/json\r\nContent-Length: {d}\r\n\r\n", .{ credential, body_length });
+}
+
+test "socket ingress reads fragmented bodies larger than scratch without changing bytes" {
+    const allocator = std.testing.allocator;
+    const expected: [64]u8 = @splat('a');
+    const session: [64]u8 = @splat('b');
+    const request_id: [64]u8 = @splat('c');
+    const body = try allocator.alloc(u8, 16 * 1024 + 137);
+    defer allocator.free(body);
+    @memset(body, 'x');
+    const header = try testHeader(allocator, &expected, body.len);
+    defer allocator.free(header);
+    const fragments = [_][]const u8{ header, body[0..1024], body[1024..8192], body[8192..] };
+    const request = try readSocketRequest(&fragments, &expected, &session, &request_id);
+    defer freeRequest(allocator, request);
+    try std.testing.expectEqualSlices(u8, body, request.body);
+    try std.testing.expectEqualStrings("2023-06-01", request.anthropic_version);
+}
+
+test "socket ingress accepts a coalesced header and complete body" {
+    const allocator = std.testing.allocator;
+    const expected: [64]u8 = @splat('a');
+    const session: [64]u8 = @splat('b');
+    const request_id: [64]u8 = @splat('c');
+    const body = "{\"model\":\"fixture\"}";
+    const header = try testHeader(allocator, &expected, body.len);
+    defer allocator.free(header);
+    const combined = try std.mem.concat(allocator, u8, &.{ header, body });
+    defer allocator.free(combined);
+    const fragments = [_][]const u8{combined};
+    const request = try readSocketRequest(&fragments, &expected, &session, &request_id);
+    defer freeRequest(allocator, request);
+    try std.testing.expectEqualStrings(body, request.body);
+}
+
+test "socket ingress rejects coalesced pipelined bytes and declared overflow" {
+    const allocator = std.testing.allocator;
+    const expected: [64]u8 = @splat('a');
+    const session: [64]u8 = @splat('b');
+    const request_id: [64]u8 = @splat('c');
+    const header = try testHeader(allocator, &expected, 2);
+    defer allocator.free(header);
+    const pipelined = try std.mem.concat(allocator, u8, &.{ header, "{}POST /v1/messages HTTP/1.1\r\n\r\n" });
+    defer allocator.free(pipelined);
+    const fragments = [_][]const u8{pipelined};
+    try std.testing.expectError(error.TrailingRequest, readSocketRequest(&fragments, &expected, &session, &request_id));
+    const oversized = try testHeader(allocator, &expected, Limits.body_bytes + 1);
+    defer allocator.free(oversized);
+    const overflow = [_][]const u8{oversized};
+    try std.testing.expectError(error.RequestTooLarge, readSocketRequest(&overflow, &expected, &session, &request_id));
+}
+
+const DispatchProbe = struct {
+    calls: usize = 0,
+
+    fn dispatch(context: *anyopaque, allocator: std.mem.Allocator, payload: []const u8, until: std.Io.Clock.Timestamp) ![]u8 {
+        _ = allocator;
+        _ = payload;
+        _ = until;
+        const self: *DispatchProbe = @ptrCast(@alignCast(context));
+        self.calls += 1;
+        return error.UnexpectedDispatch;
+    }
+};
+
+test "bad socket authentication returns local 401 with zero adapter or upstream dispatch" {
+    const allocator = std.testing.allocator;
+    var fixture = try SocketFixture.init();
+    defer fixture.deinit();
+    const expected: [64]u8 = @splat('a');
+    const wrong: [64]u8 = @splat('b');
+    const header = try testHeader(allocator, &wrong, 2);
+    defer allocator.free(header);
+    const wire = try std.mem.concat(allocator, u8, &.{ header, "{}" });
+    defer allocator.free(wire);
+    try writeBytes(std.testing.io, fixture.pair[0], wire, .fromNow(std.testing.io, .{ .clock = .awake, .raw = .fromSeconds(2) }));
+    var probe: DispatchProbe = .{};
+    var server: Server = .{
+        .allocator = allocator,
+        .io = std.testing.io,
+        .dispatcher = .{ .context = &probe, .call = DispatchProbe.dispatch },
+        .network = undefined,
+        .capability = expected,
+        .listener = fixture.pair[1],
+    };
+    handleConnection(&server, fixture.pair[1]);
+    fixture.pair[1] = -1;
+    try std.testing.expectEqual(@as(usize, 0), probe.calls);
+    var response: [2048]u8 = undefined;
+    const count = c.recv(fixture.pair[0], &response, response.len, 0);
+    try std.testing.expect(count > 0);
+    try std.testing.expect(std.mem.startsWith(u8, response[0..@intCast(count)], "HTTP/1.1 401 "));
+}
+
+test "loopback server shutdown epochs stop accept and worker ownership without requests" {
+    var threaded: std.Io.Threaded = .init(std.testing.allocator, .{ .concurrent_limit = .limited(8) });
+    defer threaded.deinit();
+    var probe: DispatchProbe = .{};
+    const capability: [64]u8 = @splat('a');
+    for (0..2) |_| {
+        const server = try start(threaded.io(), std.testing.allocator, .{ .context = &probe, .call = DispatchProbe.dispatch }, capability, 0);
+        server.deinit();
+    }
+    try std.testing.expectEqual(@as(usize, 0), probe.calls);
 }

@@ -178,8 +178,9 @@ pub const Request = struct {
     }
 };
 
-/// Dedicated Messages transport. Callers cannot supply a URL, arbitrary headers,
-/// redirect policy, proxy, netrc file, retry count, or connection reuse policy.
+/// Dedicated Messages transport for an admitted API key, emitted only as
+/// x-api-key. Callers cannot supply a URL, arbitrary headers, redirect policy,
+/// proxy, netrc file, retry count, or connection reuse policy.
 pub const ClaudeRequest = struct {
     account_id: []const u8,
     grant_id: []const u8,
@@ -1665,7 +1666,10 @@ pub const Client = struct {
         }
         if (request.endpoint == .github_identity or request.endpoint == .github_capacity) try appendHeader(transfer, "X-GitHub-Api-Version: 2022-11-28");
         if (request.access_token) |token| {
-            transfer.authorization = try self.allocator.printSentinel("Authorization: Bearer {s}", .{token}, 0);
+            transfer.authorization = if (transfer.request.claude_version != null)
+                try self.allocator.printSentinel("x-api-key: {s}", .{token}, 0)
+            else
+                try self.allocator.printSentinel("Authorization: Bearer {s}", .{token}, 0);
             try appendHeader(transfer, transfer.authorization.?.ptr);
         }
         if (request.provider_account_id) |hint| {
@@ -2084,7 +2088,7 @@ const Fixture = struct {
     // Test-only pre-accept race; its wait spends the original accept deadline.
     hold_accept_model: bool = false,
     port: u16,
-    mode: enum { json, redirect, oversized, delayed, stream, oauth_form, oauth_oss, oauth_redirect, oauth_large, oauth_hold, jwks, jwks_redirect, jwks_large, jwks_delayed },
+    mode: enum { json, redirect, oversized, delayed, stream, oauth_form, oauth_oss, oauth_redirect, oauth_large, oauth_hold, jwks, jwks_redirect, jwks_large, jwks_delayed, claude },
     jwks_body: []const u8 = "{\"keys\":[]}",
     token_body: ?[]const u8 = null,
     expected_client: [256]u8 = @splat(0),
@@ -2103,6 +2107,7 @@ const Fixture = struct {
     authorization_seen: std.atomic.Value(bool) = .init(false),
     oauth_wire_valid: std.atomic.Value(bool) = .init(false),
     jwks_wire_valid: std.atomic.Value(bool) = .init(false),
+    claude_wire_valid: std.atomic.Value(bool) = .init(false),
     oauth_no_ambient_headers: std.atomic.Value(bool) = .init(false),
     request_count: std.atomic.Value(u32) = .init(0),
     delay_ms: u32 = 200,
@@ -2220,9 +2225,9 @@ const Fixture = struct {
         }
         const oauth_request = switch (self.mode) {
             .oauth_form, .oauth_oss, .oauth_redirect, .oauth_large, .oauth_hold => true,
-            .json, .redirect, .oversized, .delayed, .stream, .jwks, .jwks_redirect, .jwks_large, .jwks_delayed => false,
+            .json, .redirect, .oversized, .delayed, .stream, .jwks, .jwks_redirect, .jwks_large, .jwks_delayed, .claude => false,
         };
-        if (oauth_request) {
+        if (oauth_request or self.mode == .claude) {
             const end = std.mem.indexOf(u8, request[0..length], "\r\n\r\n") orelse return;
             const header = request[0..end];
             const content_at = std.ascii.findIgnoreCase(header, "content-length:") orelse return;
@@ -2238,16 +2243,27 @@ const Fixture = struct {
                 length += @intCast(received);
             }
             const body = request[end + 4 .. end + 4 + body_length];
-            self.oauth_no_ambient_headers.store(std.ascii.findIgnoreCase(header, "authorization:") == null and std.ascii.findIgnoreCase(header, "cookie:") == null and std.ascii.findIgnoreCase(header, "chatgpt-account-id:") == null, .release);
-            var valid = std.ascii.findIgnoreCase(header, "content-type: application/x-www-form-urlencoded") != null;
-            if (self.mode == .oauth_oss) {
-                valid = valid and std.mem.startsWith(u8, header, "POST /api/accounts/oauth/token HTTP/1.1\r\n") and self.ossFormMatches(body);
+            if (self.mode == .claude) {
+                const valid = std.mem.startsWith(u8, header, "POST /v1/messages HTTP/1.1\r\n") and
+                    std.ascii.findIgnoreCase(header, "x-api-key: synthetic-access") != null and
+                    std.ascii.findIgnoreCase(header, "anthropic-version: 2023-06-01") != null and
+                    std.ascii.findIgnoreCase(header, "content-type: application/json") != null and
+                    std.ascii.findIgnoreCase(header, "authorization:") == null and
+                    std.ascii.findIgnoreCase(header, "cookie:") == null and
+                    std.mem.eql(u8, body, "{\"model\":\"fixture\",\"max_tokens\":1}");
+                self.claude_wire_valid.store(valid, .release);
             } else {
-                valid = valid and std.mem.startsWith(u8, header, "POST /oauth/token HTTP/1.1\r\n") and std.mem.startsWith(u8, body, "grant_type=authorization_code&client_id=omux-fixture-client&code=synthetic-callback-code&redirect_uri=http%3A%2F%2F127.0.0.1%2Fauth%2Fcallback&code_verifier=");
-                const verifier = std.mem.indexOf(u8, body, "&code_verifier=") orelse return;
-                valid = valid and body[verifier + "&code_verifier=".len ..].len == 86;
+                self.oauth_no_ambient_headers.store(std.ascii.findIgnoreCase(header, "authorization:") == null and std.ascii.findIgnoreCase(header, "cookie:") == null and std.ascii.findIgnoreCase(header, "chatgpt-account-id:") == null, .release);
+                var valid = std.ascii.findIgnoreCase(header, "content-type: application/x-www-form-urlencoded") != null;
+                if (self.mode == .oauth_oss) {
+                    valid = valid and std.mem.startsWith(u8, header, "POST /api/accounts/oauth/token HTTP/1.1\r\n") and self.ossFormMatches(body);
+                } else {
+                    valid = valid and std.mem.startsWith(u8, header, "POST /oauth/token HTTP/1.1\r\n") and std.mem.startsWith(u8, body, "grant_type=authorization_code&client_id=omux-fixture-client&code=synthetic-callback-code&redirect_uri=http%3A%2F%2F127.0.0.1%2Fauth%2Fcallback&code_verifier=");
+                    const verifier = std.mem.indexOf(u8, body, "&code_verifier=") orelse return;
+                    valid = valid and body[verifier + "&code_verifier=".len ..].len == 86;
+                }
+                self.oauth_wire_valid.store(valid, .release);
             }
-            self.oauth_wire_valid.store(valid, .release);
         }
         switch (self.mode) {
             .jwks, .jwks_redirect, .jwks_large, .jwks_delayed => {
@@ -2308,6 +2324,7 @@ const Fixture = struct {
                 const payload: [oauth_token.max_body_bytes + 1]u8 = @splat('x');
                 sendAll(peer, &payload);
             },
+            .claude => sendAll(peer, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"),
             .stream => {
                 sendAll(peer, "HTTP/1.1 200 OK\r\nContent-Length: 786432\r\nConnection: close\r\n\r\n");
                 const payload: [16384]u8 = @splat('x');
@@ -2688,6 +2705,14 @@ fn awaitResult(client: *Client) !Completion {
     return error.FixtureTimeout;
 }
 
+fn awaitClaudeResult(client: *Client) !ClaudeCompletion {
+    for (0..300) |_| {
+        if (client.pollClaude()) |result| return result;
+        sleepMilliseconds(5);
+    }
+    return error.FixtureTimeout;
+}
+
 const FixtureShutdownModel = struct {
     fn wait(flag: *const std.atomic.Value(bool)) !void {
         const until = monotonicMilliseconds() + 3000;
@@ -2958,6 +2983,41 @@ test "slow stream consumer pauses and resumes within the bounded chunk budget" {
     try std.testing.expectEqual(@as(usize, 786432), received);
     try std.testing.expectEqual(@as(u16, 200), result.result.response.status);
     try std.testing.expectEqual(@as(usize, 0), result.result.response.body.len);
+}
+
+test "Claude API key uses x-api-key with fixed Messages wire and isolated chunks" {
+    const allocator = std.testing.allocator;
+    var server = try Fixture.listen(.claude);
+    defer server.deinit();
+    try server.start();
+    const client = try Client.init(allocator);
+    defer client.deinit();
+    const id = try client.startClaude(.{
+        .account_id = "synthetic-account",
+        .grant_id = "synthetic-grant",
+        .access_token = "synthetic-access",
+        .anthropic_version = "2023-06-01",
+        .body = "{\"model\":\"fixture\",\"max_tokens\":1}",
+        .fixture_port = server.port,
+    });
+    var result = try awaitClaudeResult(client);
+    defer result.deinit(allocator);
+    try std.testing.expectEqual(id, result.id);
+    try std.testing.expectEqual(@as(u16, 200), result.result.response.status);
+    try std.testing.expect(result.result.response.streaming);
+    var body: std.ArrayList(u8) = .empty;
+    defer body.deinit(allocator);
+    while (client.pollClaudeChunk()) |item| {
+        var chunk = item;
+        defer chunk.clear();
+        try std.testing.expectEqual(id, chunk.id);
+        try body.appendSlice(allocator, chunk.slice());
+    }
+    try std.testing.expectEqualStrings("ok", body.items);
+    try std.testing.expect(client.pollChunk() == null);
+    try std.testing.expect(client.poll() == null);
+    try std.testing.expect(server.claude_wire_valid.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 1), server.request_count.load(.acquire));
 }
 
 test "abandoning paused stream releases chunks and owned completion survives shutdown" {
