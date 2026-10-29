@@ -6830,6 +6830,20 @@ pub const Engine = struct {
             _ = try self.authenticate(params);
             return self.enrollFixture(allocator, request.id, params);
         }
+        if (builtin.is_test and eql(method, "fixture.credentialKind")) {
+            if (channel != .adapter or !eql(try self.authenticate(params), "enrollment")) return error.WrongPurpose;
+            const grant_id = try control.string(params, "grant_id");
+            const kind = std.meta.stringToEnum(domain.CredentialKind, try control.string(params, "credential_kind")) orelse return error.InvalidParams;
+            var found = false;
+            for (self.state.grants.items) |*grant| if (eql(grant.id, grant_id)) {
+                grant.credential_kind = kind;
+                found = true;
+                break;
+            };
+            if (!found) return error.GrantNotReady;
+            try self.persist(&.{});
+            return control.success(allocator, request.id, .{ .updated = true });
+        }
         if (builtin.is_test and eql(method, "fixture.maintenanceBusy")) {
             if (channel != .adapter) return error.WrongChannel;
             if (!eql(try self.authenticate(params), "enrollment")) return error.WrongPurpose;
@@ -9567,6 +9581,7 @@ pub const Engine = struct {
         const encoded = try std.json.Stringify.valueAlloc(allocator, input, .{});
         defer allocator.free(encoded);
         const DemandInput = struct { provider: []const u8, audience: []const u8, purpose: domain.Purpose = .request, resource: domain.Resource, required: f64 = 1, scopes: []const []const u8 = &.{} };
+        const NormalizedDemand = struct { provider: []const u8, audience: []const u8, purpose: domain.Purpose = .request, resource: domain.Resource, required: f64 = 1, scopes: []const []const u8 = &.{}, credential_kind: ?domain.CredentialKind = null };
         const parsed = try std.json.parseFromSlice(DemandInput, allocator, encoded, .{});
         defer parsed.deinit();
         const d = parsed.value;
@@ -9587,10 +9602,19 @@ pub const Engine = struct {
         for (scopes, 0..) |scope, index| if (index != 0 and eql(scope, scopes[index - 1])) return error.InvalidParams;
         var normalized = d;
         normalized.scopes = scopes;
+        const authority_normalized: NormalizedDemand = .{
+            .provider = d.provider,
+            .audience = d.audience,
+            .purpose = d.purpose,
+            .resource = d.resource,
+            .required = d.required,
+            .scopes = scopes,
+            .credential_kind = if (eql(application, "claude")) .api_key else null,
+        };
         const normalized_bytes = if (profile == .siwc_responses)
             try std.json.Stringify.valueAlloc(allocator, .{ .request_profile = siwc_route.profile, .demand = normalized }, .{})
         else
-            try std.json.Stringify.valueAlloc(allocator, normalized, .{});
+            try std.json.Stringify.valueAlloc(allocator, authority_normalized, .{ .emit_null_optional_fields = false });
         defer allocator.free(normalized_bytes);
         var fingerprint_bytes: [32]u8 = undefined;
         std.crypto.hash.sha2.Sha256.hash(normalized_bytes, &fingerprint_bytes, .{});
@@ -9609,7 +9633,7 @@ pub const Engine = struct {
             if (!rejected) try allowed.append(allocator, account.id);
         }
         if (allowed.items.len == 0) return error.NoReadyAccount;
-        const demand: domain.Demand = .{ .allowed_account_ids = allowed.items, .provider = d.provider, .issuer = if (profile == .siwc_responses) siwc_route.issuer else null, .audience = d.audience, .purpose = d.purpose, .resource = d.resource, .required = d.required, .scopes = d.scopes, .now = self.now() };
+        const demand: domain.Demand = .{ .allowed_account_ids = allowed.items, .provider = d.provider, .issuer = if (profile == .siwc_responses) siwc_route.issuer else null, .audience = d.audience, .purpose = d.purpose, .resource = d.resource, .required = d.required, .scopes = d.scopes, .credential_kind = authority_normalized.credential_kind, .now = self.now() };
         const previous = self.state.binding(binding_id);
         var paired_grants: std.ArrayList(domain.Grant) = .empty;
         defer paired_grants.deinit(allocator);
@@ -9837,6 +9861,7 @@ pub const Engine = struct {
         const held = lease orelse return error.UnknownLease;
         if (held.expires_at <= self.now()) return error.LeaseExpired;
         const grant = self.state.grant(held.grant_id) orelse return error.GrantNotReady;
+        if (eql(native.application, "claude") and grant.credential_kind != .api_key) return error.UnsupportedCredentialKind;
         if (profile == .siwc_responses) {
             const binding = self.state.binding(held.binding_id) orelse return error.BindingChanged;
             if (!eql(binding.account_id, held.account_id) or !eql(binding.grant_id, held.grant_id) or
@@ -9880,7 +9905,7 @@ pub const Engine = struct {
             .expires_at = held.expires_at,
             .route_generation = held.route_generation,
         });
-        return control.success(allocator, id, .{ .access_token = try control.string(parsed.value, "access_token"), .provider_account_id = try control.optionalString(parsed.value, "provider_account_id"), .expires_at = held.expires_at, .route_generation = held.route_generation });
+        return control.success(allocator, id, .{ .access_token = try control.string(parsed.value, "access_token"), .credential_kind = @tagName(grant.credential_kind), .provider_account_id = try control.optionalString(parsed.value, "provider_account_id"), .expires_at = held.expires_at, .route_generation = held.route_generation });
     }
 
     fn siwcReject(self: *Engine, allocator: std.mem.Allocator, id: std.json.Value, params: std.json.Value) ![]u8 {
@@ -19018,4 +19043,235 @@ test "account forget during browser identity IO tombstones lineage and removes c
     try std.testing.expect((try current.db.?.readGrantStatus(grant_account_id, grant_id)) == null);
     try std.testing.expectEqual(@as(usize, 0), current.state.accounts.items.len);
     try std.testing.expectEqual(@as(usize, 1), current.state.tombstones.items.len);
+}
+
+const ClaudeRoutingFixture = struct {
+    fn open(allocator: std.mem.Allocator, path: []const u8) !*Engine {
+        const current = try Engine.openWithKey(std.Io.Threaded.global_single_threaded.io(), allocator, path, @splat(0x6c));
+        errdefer current.deinit();
+        _ = try current.state.connectSource(.{ .id = "claude-source", .kind = .explicit, .provider = "claude", .authorized_at = 1 });
+        return current;
+    }
+
+    const Account = struct {
+        account_id: []u8,
+        grant_id: []u8,
+
+        fn deinit(self: Account, allocator: std.mem.Allocator) void {
+            allocator.free(self.account_id);
+            allocator.free(self.grant_id);
+        }
+    };
+
+    fn addAccount(current: *Engine, label: []const u8, kind: domain.CredentialKind) !Account {
+        var enrollment_capability = try current.capabilityForTest("enrollment");
+        defer std.crypto.secureZero(u8, &enrollment_capability);
+        var enrolled = try call(current, "fixture.enroll", .{ .application = "enrollment", .capability = enrollment_capability[0..], .source_id = "claude-source", .provider = "claude", .audience = "https://api.anthropic.com", .subject = label, .access_token = label });
+        defer {
+            control.wipeJson(enrolled.value);
+            enrolled.deinit();
+        }
+        const admitted = try result(enrolled.value);
+        const account_id = try std.testing.allocator.dupe(u8, try control.string(admitted, "account_id"));
+        errdefer std.testing.allocator.free(account_id);
+        const grant_id = try std.testing.allocator.dupe(u8, try control.string(admitted, "grant_id"));
+        errdefer std.testing.allocator.free(grant_id);
+        const account: Account = .{ .account_id = account_id, .grant_id = grant_id };
+        errdefer account.deinit(std.testing.allocator);
+        var persisted = try call(current, "fixture.credentialKind", .{ .application = "enrollment", .capability = enrollment_capability[0..], .grant_id = account.grant_id, .credential_kind = @tagName(kind) });
+        defer persisted.deinit();
+        _ = try result(persisted.value);
+        return account;
+    }
+
+    fn callChannel(current: *Engine, channel: Channel, method: []const u8, params: anytype) !std.json.Parsed(std.json.Value) {
+        const payload = try std.json.Stringify.valueAlloc(std.testing.allocator, .{ .jsonrpc = "2.0", .id = 1, .method = method, .params = params }, .{});
+        defer {
+            std.crypto.secureZero(u8, payload);
+            std.testing.allocator.free(payload);
+        }
+        const reply = try current.dispatch(std.testing.allocator, payload, channel);
+        defer {
+            std.crypto.secureZero(u8, reply);
+            std.testing.allocator.free(reply);
+        }
+        return std.json.parseFromSlice(std.json.Value, std.testing.allocator, reply, .{ .allocate = .alloc_always });
+    }
+
+    fn call(current: *Engine, method: []const u8, params: anytype) !std.json.Parsed(std.json.Value) {
+        return callChannel(current, .adapter, method, params);
+    }
+
+    fn result(reply: std.json.Value) !std.json.Value {
+        return control.get(reply, "result") orelse error.UnexpectedRpcFailure;
+    }
+
+    fn expectError(reply: std.json.Value, expected: []const u8) !void {
+        const failure = control.get(reply, "error") orelse return error.UnexpectedRpcSuccess;
+        try std.testing.expectEqualStrings(expected, try control.string(failure, "message"));
+    }
+
+    fn acquire(current: *Engine, capability: [64]u8, request_id: []const u8, model: []const u8) !std.json.Parsed(std.json.Value) {
+        return call(current, "adapter.acquire", .{
+            .application = "claude",
+            .capability = capability[0..],
+            .session_id = "claude-session",
+            .request_id = request_id,
+            .demand = .{ .provider = "claude", .audience = "https://api.anthropic.com", .purpose = "request", .resource = .{ .kind = "model", .target = model, .unit = "tokens" }, .required = 1 },
+        });
+    }
+
+    fn materialize(current: *Engine, capability: [64]u8, handle: []const u8) !std.json.Parsed(std.json.Value) {
+        return call(current, "adapter.materialize", .{ .application = "claude", .capability = capability[0..], .lease_handle = handle });
+    }
+
+    fn report(current: *Engine, capability: [64]u8, handle: []const u8, event: []const u8, status: u16) !std.json.Parsed(std.json.Value) {
+        const rejected = std.mem.eql(u8, event, "rejected");
+        return call(current, "adapter.report", .{
+            .application = "claude",
+            .capability = capability[0..],
+            .lease_handle = handle,
+            .event = event,
+            .pre_acceptance = rejected,
+            .response_started = !rejected,
+            .status = status,
+        });
+    }
+
+    fn ownedLease(allocator: std.mem.Allocator, reply: std.json.Value) ![]u8 {
+        return allocator.dupe(u8, try control.string(try result(reply), "lease_handle"));
+    }
+};
+
+test "Claude acquisition filters mixed grant kinds and materializes API-key authority" {
+    const allocator = std.testing.allocator;
+    var directory = std.testing.tmpDir(.{});
+    defer directory.cleanup();
+    try std.testing.expectEqual(@as(c_int, 0), std.c.fchmodat(directory.dir.handle, ".", 0o700, 0));
+    const path = try directory.dir.realPathFileAlloc(std.testing.io, ".", allocator);
+    defer allocator.free(path);
+    const current = try ClaudeRoutingFixture.open(allocator, path);
+    defer current.deinit();
+    const cookie = try ClaudeRoutingFixture.addAccount(current, "cookie", .cookie_session);
+    defer cookie.deinit(allocator);
+    const oauth = try ClaudeRoutingFixture.addAccount(current, "oauth", .oauth_access);
+    defer oauth.deinit(allocator);
+    const browser_account = try ClaudeRoutingFixture.addAccount(current, "browser", .browser_bound);
+    defer browser_account.deinit(allocator);
+    const api = try ClaudeRoutingFixture.addAccount(current, "api_key", .api_key);
+    defer api.deinit(allocator);
+    var capability = try current.capabilityForTest("claude");
+    defer std.crypto.secureZero(u8, &capability);
+    var acquired = try ClaudeRoutingFixture.acquire(current, capability, "mixed-kind-request", "fixture-model");
+    defer acquired.deinit();
+    const selected = try ClaudeRoutingFixture.result(acquired.value);
+    try std.testing.expectEqualStrings(api.account_id, try control.string(selected, "account_id"));
+    try std.testing.expectEqualStrings(api.grant_id, try control.string(selected, "grant_id"));
+    const lease = try ClaudeRoutingFixture.ownedLease(allocator, acquired.value);
+    defer allocator.free(lease);
+    const intent = current.requests.intentForHandle("claude", lease) orelse return error.UnknownLease;
+    const ExpectedDemand = struct { provider: []const u8, audience: []const u8, purpose: domain.Purpose, resource: domain.Resource, required: f64, scopes: []const []const u8, credential_kind: domain.CredentialKind };
+    const normalized = try std.json.Stringify.valueAlloc(allocator, ExpectedDemand{
+        .provider = "claude",
+        .audience = "https://api.anthropic.com",
+        .purpose = .request,
+        .resource = .{ .kind = "model", .target = "fixture-model", .unit = .tokens },
+        .required = 1,
+        .scopes = &.{},
+        .credential_kind = .api_key,
+    }, .{ .emit_null_optional_fields = false });
+    defer allocator.free(normalized);
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(normalized, &digest, .{});
+    const expected_fingerprint = std.fmt.bytesToHex(digest, .lower);
+    try std.testing.expect(std.mem.eql(u8, &expected_fingerprint, intent.demand_fingerprint));
+    var changed_demand = try ClaudeRoutingFixture.acquire(current, capability, "mixed-kind-request", "different-model");
+    defer changed_demand.deinit();
+    try ClaudeRoutingFixture.expectError(changed_demand.value, "RequestMismatch");
+    var materialized = try ClaudeRoutingFixture.materialize(current, capability, lease);
+    defer {
+        control.wipeJson(materialized.value);
+        materialized.deinit();
+    }
+    const secret = try ClaudeRoutingFixture.result(materialized.value);
+    try std.testing.expectEqualStrings("api_key", try control.string(secret, "credential_kind"));
+    try std.testing.expectEqualStrings("api_key", try control.string(secret, "access_token"));
+    var accepted = try ClaudeRoutingFixture.report(current, capability, lease, "accepted", 0);
+    defer accepted.deinit();
+    _ = try ClaudeRoutingFixture.result(accepted.value);
+    var repeated = try ClaudeRoutingFixture.acquire(current, capability, "mixed-kind-request", "fixture-model");
+    defer repeated.deinit();
+    try ClaudeRoutingFixture.expectError(repeated.value, "AttemptBudgetExhausted");
+    var completed = try ClaudeRoutingFixture.report(current, capability, lease, "completed", 0);
+    defer completed.deinit();
+    _ = try ClaudeRoutingFixture.result(completed.value);
+}
+
+test "Claude rejected-account alternate excludes OAuth and the rejected API-key account" {
+    const allocator = std.testing.allocator;
+    var directory = std.testing.tmpDir(.{});
+    defer directory.cleanup();
+    try std.testing.expectEqual(@as(c_int, 0), std.c.fchmodat(directory.dir.handle, ".", 0o700, 0));
+    const path = try directory.dir.realPathFileAlloc(std.testing.io, ".", allocator);
+    defer allocator.free(path);
+    const current = try ClaudeRoutingFixture.open(allocator, path);
+    defer current.deinit();
+    const oauth = try ClaudeRoutingFixture.addAccount(current, "oauth", .oauth_access);
+    defer oauth.deinit(allocator);
+    const first_account = try ClaudeRoutingFixture.addAccount(current, "first", .api_key);
+    defer first_account.deinit(allocator);
+    const second_account = try ClaudeRoutingFixture.addAccount(current, "second", .api_key);
+    defer second_account.deinit(allocator);
+    var capability = try current.capabilityForTest("claude");
+    defer std.crypto.secureZero(u8, &capability);
+    var first = try ClaudeRoutingFixture.acquire(current, capability, "alternate-request", "fixture-model");
+    defer first.deinit();
+    try std.testing.expectEqualStrings(first_account.account_id, try control.string(try ClaudeRoutingFixture.result(first.value), "account_id"));
+    const first_lease = try ClaudeRoutingFixture.ownedLease(allocator, first.value);
+    defer allocator.free(first_lease);
+    var rejected = try ClaudeRoutingFixture.report(current, capability, first_lease, "rejected", 429);
+    defer rejected.deinit();
+    _ = try ClaudeRoutingFixture.result(rejected.value);
+    var second = try ClaudeRoutingFixture.acquire(current, capability, "alternate-request", "fixture-model");
+    defer second.deinit();
+    try std.testing.expectEqualStrings(second_account.account_id, try control.string(try ClaudeRoutingFixture.result(second.value), "account_id"));
+    const second_lease = try ClaudeRoutingFixture.ownedLease(allocator, second.value);
+    defer allocator.free(second_lease);
+    try std.testing.expect(!std.mem.eql(u8, first_lease, second_lease));
+    var second_rejected = try ClaudeRoutingFixture.report(current, capability, second_lease, "rejected", 403);
+    defer second_rejected.deinit();
+    _ = try ClaudeRoutingFixture.result(second_rejected.value);
+    var exhausted = try ClaudeRoutingFixture.acquire(current, capability, "alternate-request", "fixture-model");
+    defer exhausted.deinit();
+    try ClaudeRoutingFixture.expectError(exhausted.value, "AttemptBudgetExhausted");
+}
+
+test "Claude stale lease kind drift refuses before grant decryption" {
+    const allocator = std.testing.allocator;
+    var directory = std.testing.tmpDir(.{});
+    defer directory.cleanup();
+    try std.testing.expectEqual(@as(c_int, 0), std.c.fchmodat(directory.dir.handle, ".", 0o700, 0));
+    const path = try directory.dir.realPathFileAlloc(std.testing.io, ".", allocator);
+    defer allocator.free(path);
+    const current = try ClaudeRoutingFixture.open(allocator, path);
+    defer current.deinit();
+    const api = try ClaudeRoutingFixture.addAccount(current, "api_key", .api_key);
+    defer api.deinit(allocator);
+    var capability = try current.capabilityForTest("claude");
+    defer std.crypto.secureZero(u8, &capability);
+    var acquired = try ClaudeRoutingFixture.acquire(current, capability, "stale-kind-request", "fixture-model");
+    defer acquired.deinit();
+    const lease = try ClaudeRoutingFixture.ownedLease(allocator, acquired.value);
+    defer allocator.free(lease);
+    var enrollment_capability = try current.capabilityForTest("enrollment");
+    defer std.crypto.secureZero(u8, &enrollment_capability);
+    var persisted = try ClaudeRoutingFixture.call(current, "fixture.credentialKind", .{ .application = "enrollment", .capability = enrollment_capability[0..], .grant_id = api.grant_id, .credential_kind = "oauth_access" });
+    defer persisted.deinit();
+    _ = try ClaudeRoutingFixture.result(persisted.value);
+    var expired = try ClaudeRoutingFixture.call(current, "fixture.expireGrant", .{ .application = "claude", .capability = capability[0..], .lease_handle = lease });
+    defer expired.deinit();
+    _ = try ClaudeRoutingFixture.result(expired.value);
+    var refused = try ClaudeRoutingFixture.materialize(current, capability, lease);
+    defer refused.deinit();
+    try ClaudeRoutingFixture.expectError(refused.value, "UnsupportedCredentialKind");
 }

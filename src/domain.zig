@@ -200,6 +200,7 @@ pub const Demand = struct {
     now: i64,
     requires_capacity: bool = false,
     allow_browser_bound: bool = false,
+    credential_kind: ?CredentialKind = null,
     allowed_account_ids: []const []const u8 = &.{},
 };
 pub const Selection = struct {
@@ -1190,6 +1191,7 @@ pub const State = struct {
         const source = self.sources.items[self.sourceIndex(g.source_id) orelse return false];
         if (source.status == .disconnected or source.authorized_at > demand.now or !unexpired(source.authorized_until, demand.now)) return false;
         if (demand.issuer) |issuer| if (!eql(owner.identity.issuer, issuer)) return false;
+        if (demand.credential_kind) |kind| if (g.credential_kind != kind) return false;
         if (g.credential_kind == .oauth_refresh) return false;
         if (g.credential_kind == .browser_bound and (!demand.allow_browser_bound or source.status != .connected)) return false;
         if (source.status == .detached and g.ownership == .external and g.credential_kind == .browser_bound) return false;
@@ -1531,6 +1533,23 @@ fn fixtureDemand() Demand {
 }
 fn fixtureObservation(account_id: []const u8, bucket: []const u8, remaining: f64) Observation {
     return .{ .account_id = account_id, .resource = .{ .kind = "requests" }, .bucket_id = bucket, .remaining = remaining, .limit = 100, .window_start = 0, .window_end = 100, .observed_at = 1, .expires_at = 50, .provenance = .fixture };
+}
+
+test "credential-kind demand filters mixed grants and incompatible sticky routes" {
+    var state = try fixtureState();
+    defer state.deinit();
+    state.grants.items[0].credential_kind = .cookie_session;
+    state.grants.items[1].credential_kind = .api_key;
+    _ = try state.addGrant(.{ .id = "refresh-only", .account_id = "account-a", .source_id = "source", .credential_kind = .oauth_refresh, .ownership = .omux, .audience = "https://api.example", .purposes = &.{.renewal} });
+    _ = try state.addGrant(.{ .id = "browser-only", .account_id = "account-a", .source_id = "source", .credential_kind = .browser_bound, .ownership = .external, .audience = "https://api.example", .purposes = &.{.request} });
+    _ = try state.bind(.{ .id = "sticky-oauth", .application = "claude", .session_id = "thread", .account_id = "account-a", .grant_id = "grant-a", .grant_generation = 1 });
+    var demand = fixtureDemand();
+    demand.credential_kind = .api_key;
+    const selected = try state.select(demand, "sticky-oauth");
+    try std.testing.expectEqualStrings("account-b", selected.account_id);
+    try std.testing.expectEqualStrings("grant-b", selected.grant_id);
+    try std.testing.expect(!selected.sticky);
+    try std.testing.expectEqualStrings("account-a", (try state.select(fixtureDemand(), null)).account_id);
 }
 
 test "redacted account views keep independent evidence unknown and omit provider identity" {
