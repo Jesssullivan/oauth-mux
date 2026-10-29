@@ -704,7 +704,7 @@ fn chooseConfigWithBudget(allocator: std.mem.Allocator, options: Options, budget
             }
             return std.fmt.allocPrint(allocator, "{s}/.codex/config.toml", .{options.home});
         },
-        .claude => std.fmt.allocPrint(allocator, "{s}/.claude/settings.json", .{options.home}),
+        .claude => return std.fmt.allocPrint(allocator, "{s}/.claude/settings.json", .{options.home}),
         .git => {
             const conventional = try std.fmt.allocPrint(allocator, "{s}/.gitconfig", .{options.home});
             errdefer allocator.free(conventional);

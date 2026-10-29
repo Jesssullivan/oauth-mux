@@ -4,10 +4,10 @@
 //! subscription support, or live continuity evidence.
 const std = @import("std");
 const c = @import("c");
-const engine_module = @import("engine.zig");
 const control = @import("control.zig");
-const request_fences = @import("claude_request.zig");
 const transport = @import("transport.zig");
+
+const anthropic_audience = "https://api.anthropic.com";
 
 pub const Limits = struct {
     pub const header_bytes = 16 * 1024;
@@ -174,7 +174,7 @@ fn acquire(dispatcher: Dispatcher, allocator: std.mem.Allocator, capability: []c
         .request_id = request.request_id,
         .demand = .{
             .provider = "claude",
-            .audience = request_fences.anthropic_audience,
+            .audience = anthropic_audience,
             .purpose = "request",
             .resource = .{ .kind = "model", .target = demand.model, .unit = "tokens" },
             .required = @as(f64, @floatFromInt(demand.max_tokens)),
@@ -347,11 +347,6 @@ pub fn execute(
     }
 }
 
-fn engineDispatch(context: *anyopaque, allocator: std.mem.Allocator, payload: []const u8, until: std.Io.Clock.Timestamp) ![]u8 {
-    const engine: *engine_module.Engine = @ptrCast(@alignCast(context));
-    return engine.dispatchUntil(allocator, payload, .adapter, until);
-}
-
 const TransportUpstream = struct {
     io: std.Io,
     client: *transport.Client,
@@ -471,13 +466,20 @@ const SocketDownstream = struct {
     }
 };
 
+fn authenticateClient(expected: []const u8, presented: []const u8) !void {
+    if (expected.len != 64 or presented.len != expected.len) return error.ClientAuthenticationFailed;
+    var difference: u8 = 0;
+    for (expected, presented) |left, right| difference |= left ^ right;
+    if (difference != 0) return error.ClientAuthenticationFailed;
+}
+
 fn authenticateIngress(expected: []const u8, authorization: ?[]const u8, api_key: ?[]const u8) !void {
     if ((authorization == null) == (api_key == null)) return error.ClientAuthenticationFailed;
     if (authorization) |value| {
         if (!std.mem.startsWith(u8, value, "Bearer ")) return error.ClientAuthenticationFailed;
-        return request_fences.authenticateClient(expected, value["Bearer ".len..]);
+        return authenticateClient(expected, value["Bearer ".len..]);
     }
-    return request_fences.authenticateClient(expected, api_key.?);
+    return authenticateClient(expected, api_key.?);
 }
 
 fn readRequest(allocator: std.mem.Allocator, io: std.Io, fd: c_int, until: std.Io.Clock.Timestamp, expected_credential: []const u8, session_id: []const u8, request_id: []const u8) !Request {
@@ -577,7 +579,7 @@ fn handleConnection(server: *Server, fd: c_int) void {
     defer freeRequest(server.allocator, request);
     var socket: SocketDownstream = .{ .io = server.io, .fd = fd, .until = until };
     var upstream: TransportUpstream = .{ .io = server.io, .client = server.network, .mutex = &server.network_mutex, .fixture_port = server.fixture_port };
-    execute(server.allocator, .{ .context = server.engine, .call = engineDispatch }, .{ .context = &upstream, .send = TransportUpstream.send }, .{ .context = &socket, .write = SocketDownstream.write }, &server.capability, request, until) catch {
+    execute(server.allocator, server.dispatcher, .{ .context = &upstream, .send = TransportUpstream.send }, .{ .context = &socket, .write = SocketDownstream.write }, &server.capability, request, until) catch {
         writeLocal(.{ .context = &socket, .write = SocketDownstream.write }, server.allocator, 500, "Loopback request failed closed.");
     };
 }
@@ -610,7 +612,7 @@ fn listenLoopback(port: u16) !c_int {
 pub const Server = struct {
     allocator: std.mem.Allocator,
     io: std.Io,
-    engine: *engine_module.Engine,
+    dispatcher: Dispatcher,
     network: *transport.Client,
     capability: [64]u8,
     listener: c_int,
@@ -631,9 +633,9 @@ pub const Server = struct {
         self.mutex.unlock(self.io);
         if (self.accept_thread) |thread| thread.join();
         _ = c.close(self.listener);
-        for (&self.workers) |*worker| if (worker.*) |thread| {
+        for (&self.workers) |*slot| if (slot.*) |thread| {
             thread.join();
-            worker.* = null;
+            slot.* = null;
         };
         for (self.jobs[0..self.queue_len]) |fd| _ = c.close(fd);
         self.network.deinit();
@@ -691,7 +693,7 @@ pub const Server = struct {
     }
 };
 
-pub fn start(io: std.Io, allocator: std.mem.Allocator, engine: *engine_module.Engine, capability: [64]u8, port: u16) !*Server {
+pub fn start(io: std.Io, allocator: std.mem.Allocator, dispatcher: Dispatcher, capability: [64]u8, port: u16) !*Server {
     if (port == 0) return error.InvalidEndpoint;
     const self = try allocator.create(Server);
     errdefer allocator.destroy(self);
@@ -699,7 +701,7 @@ pub fn start(io: std.Io, allocator: std.mem.Allocator, engine: *engine_module.En
     errdefer _ = c.close(listener);
     const network = try transport.Client.init(allocator);
     errdefer network.deinit();
-    self.* = .{ .allocator = allocator, .io = io, .engine = engine, .network = network, .capability = capability, .listener = listener };
+    self.* = .{ .allocator = allocator, .io = io, .dispatcher = dispatcher, .network = network, .capability = capability, .listener = listener };
     var started: usize = 0;
     errdefer {
         self.mutex.lockUncancelable(io);
@@ -715,11 +717,19 @@ pub fn start(io: std.Io, allocator: std.mem.Allocator, engine: *engine_module.En
 
 test "loopback authentication requires exactly one matching credential carrier" {
     const expected: [64]u8 = @splat('a');
-    try authenticateIngress(&expected, "Bearer " ++ ("a" ** 64), null);
-    try authenticateIngress(&expected, null, "a" ** 64);
+    const wrong: [64]u8 = @splat('b');
+    var bearer: [71]u8 = undefined;
+    @memcpy(bearer[0..7], "Bearer ");
+    @memset(bearer[7..], 'a');
+    var wrong_bearer: [71]u8 = undefined;
+    @memcpy(wrong_bearer[0..7], "Bearer ");
+    @memset(wrong_bearer[7..], 'b');
+    try authenticateIngress(&expected, &bearer, null);
+    try authenticateIngress(&expected, null, &expected);
     try std.testing.expectError(error.ClientAuthenticationFailed, authenticateIngress(&expected, null, null));
-    try std.testing.expectError(error.ClientAuthenticationFailed, authenticateIngress(&expected, "Bearer " ++ ("a" ** 64), "a" ** 64));
-    try std.testing.expectError(error.ClientAuthenticationFailed, authenticateIngress(&expected, "Bearer " ++ ("b" ** 64), null));
+    try std.testing.expectError(error.ClientAuthenticationFailed, authenticateIngress(&expected, &bearer, &expected));
+    try std.testing.expectError(error.ClientAuthenticationFailed, authenticateIngress(&expected, &wrong_bearer, null));
+    try std.testing.expectError(error.ClientAuthenticationFailed, authenticateIngress(&expected, null, &wrong));
 }
 
 test "account-bound prompt cache and file references fail before demand admission" {

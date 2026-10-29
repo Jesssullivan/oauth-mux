@@ -506,6 +506,11 @@ pub fn stopForTest() !void {
     stopping.store(true, .release);
 }
 
+fn dispatchClaude(context: *anyopaque, allocator: std.mem.Allocator, payload: []const u8, until: std.Io.Clock.Timestamp) ![]u8 {
+    const engine: *Engine = @ptrCast(@alignCast(context));
+    return engine.dispatchUntil(allocator, payload, .adapter, until);
+}
+
 fn startClaudeProxy(io: std.Io, allocator: std.mem.Allocator, locations: paths.Locations, engine: *Engine) !?*claude_proxy.Server {
     const capability = paths.readCapability(allocator, locations.state, "claude") catch |err| switch (err) {
         error.AdapterNotInstalled => return null,
@@ -518,7 +523,7 @@ fn startClaudeProxy(io: std.Io, allocator: std.mem.Allocator, locations: paths.L
     if (capability.len != 64) return error.InvalidAdapterCapability;
     var retained: [64]u8 = undefined;
     @memcpy(&retained, capability);
-    return try claude_proxy.start(io, allocator, engine, retained, paths.claudePort(locations.state));
+    return try claude_proxy.start(io, allocator, .{ .context = engine, .call = dispatchClaude }, retained, paths.claudePort(locations.state));
 }
 
 fn serve(io: std.Io, allocator: std.mem.Allocator, locations: paths.Locations, custody: paths.Custody, engine: *Engine) !void {
