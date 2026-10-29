@@ -1467,6 +1467,7 @@ pub const Engine = struct {
     observation_credits: std.ArrayList(ObservationCredit) = .empty,
     fixture_identity_submissions: usize = 0,
     fixture_browser_identity_submissions: usize = 0,
+    fixture_browser_submit_failure: bool = false,
     fixture_browser_port: u16 = 0,
     fixture_observation_submissions: usize = 0,
     fixture_force_poll: bool = false,
@@ -8077,6 +8078,7 @@ pub const Engine = struct {
     fn submitBrowserIdentity(self: *Engine, pending: PendingBrowserImport) !u64 {
         const operation = self.browserImportOperation(pending.authority.request_id);
         if (builtin.is_test) self.fixture_browser_identity_submissions += 1;
+        if (builtin.is_test and self.fixture_browser_submit_failure) return error.ProviderUnavailable;
         return self.network.?.fetchIdentity(.{
             .endpoint = try browserIdentityEndpoint(pending.authority.adapter),
             .account_id = &operation,
@@ -8155,7 +8157,10 @@ pub const Engine = struct {
         // Original identity, canonical authority, context and capsule digest are
         // durable before any authenticated provider read can be issued.
         try self.persist(&.{});
-        pending.network_id = if (fixture_hold) 0 else try self.submitBrowserIdentity(pending);
+        pending.network_id = if (fixture_hold) 0 else self.submitBrowserIdentity(pending) catch |err| {
+            try self.failBrowserImport(pending, err);
+            return err;
+        };
         self.pending_browser_imports.appendAssumeCapacity(pending);
         pending_owned = false;
         return error.OperationIndeterminate;
@@ -8203,7 +8208,7 @@ pub const Engine = struct {
     fn handleBrowser(self: *Engine, allocator: std.mem.Allocator, input: browser.Validated) ![]u8 {
         const expected: browser.Channel = if (self.instance_selection == .dev) .development else .release;
         if (input.provenance.channel != expected) return error.BrowserChannelMismatch;
-        if (input.method == .health) return std.json.Stringify.valueAlloc(allocator, .{ .version = 1, .id = input.id, .result = .{ .status = if (self.poisoned) "repair_required" else "ready", .custody_available = !self.poisoned, .provider_access = false, .protocolVersion = 1, .channel = if (self.instance_selection == .dev) "development" else "release", .capabilities = .{ .source_connection = true, .production_export = false, .connect_recovery = true } } }, .{});
+        if (input.method == .health) return std.json.Stringify.valueAlloc(allocator, .{ .version = 1, .id = input.id, .result = .{ .status = if (self.poisoned) "repair_required" else "ready", .custody_available = !self.poisoned, .provider_access = false, .protocolVersion = 1, .channel = if (self.instance_selection == .dev) "development" else "release", .capabilities = .{ .source_connection = true, .production_export = false, .connect_recovery = true, .import_recovery = true } } }, .{});
         var provenance_hash = std.crypto.hash.sha2.Sha256.init(.{});
         for ([_][]const u8{ input.provenance.browser, input.provenance.extension_id, input.source_id }) |part| {
             provenance_hash.update(part);
@@ -18840,6 +18845,51 @@ test "browser import failure outcome is durable, bounded and redacted" {
     try std.testing.expect(std.mem.indexOf(u8, reply, "\"failure\":\"provider_unavailable\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, reply, "synthetic-failure-secret") == null);
     try std.testing.expect(std.mem.indexOf(u8, reply, "transport") == null);
+    try std.testing.expectEqual(@as(usize, 0), current.state.accounts.items.len);
+    try std.testing.expectEqual(@as(usize, 0), current.state.grants.items.len);
+    try std.testing.expectEqual(@as(usize, 0), current.fixture_browser_identity_submissions);
+}
+
+test "browser identity submission failure settles durably without a late worker or secret retention" {
+    const allocator = std.testing.allocator;
+    var directory = std.testing.tmpDir(.{});
+    defer directory.cleanup();
+    try std.testing.expectEqual(@as(c_int, 0), std.c.fchmodat(directory.dir.handle, ".", 0o700, 0));
+    const path = try directory.dir.realPathFileAlloc(std.testing.io, ".", allocator);
+    defer allocator.free(path);
+    const key: envelope.Key = @splat(0x4c);
+    var current = try Engine.openWithKey(std.Io.Threaded.global_single_threaded.io(), allocator, path, key);
+    var health = try browser.decodeRequest(allocator, "{\"version\":1,\"id\":\"health\",\"method\":\"browser.health\",\"params\":{\"provenance\":{\"channel\":\"release\",\"browser\":\"firefox\",\"extensionId\":\"omux@xoxd.ai\"}}}", true, current.now());
+    defer health.deinit();
+    const health_reply = try current.handleBrowser(allocator, health.validated);
+    defer allocator.free(health_reply);
+    try std.testing.expect(std.mem.indexOf(u8, health_reply, "\"import_recovery\":true") != null);
+    try std.testing.expect(std.mem.indexOf(u8, health_reply, "\"production_export\":false") != null);
+    try browserTestConnect(current, "store-one");
+    current.fixture_browser_submit_failure = true;
+    const payload = try browserTestImportPayload(allocator, current, "submit-failure", "store-one", "synthetic-submit-secret");
+    defer allocator.free(payload);
+    var decoded = try browser.decodeRequest(allocator, payload, true, current.now());
+    defer decoded.deinit();
+    try std.testing.expectError(error.ProviderUnavailable, current.queueBrowserImport(allocator, decoded.validated, false));
+    try std.testing.expectEqual(@as(usize, 1), current.fixture_browser_identity_submissions);
+    try std.testing.expectEqual(@as(usize, 0), current.pending_browser_imports.items.len);
+    try std.testing.expectEqual(@as(usize, 0), current.state.accounts.items.len);
+    try std.testing.expectEqual(@as(usize, 0), current.state.grants.items.len);
+    const initial = try browserTestImportOutcome(current, "submit-initial-query", "submit-failure", "source-1", "store-one");
+    defer allocator.free(initial);
+    try std.testing.expect(std.mem.indexOf(u8, initial, "\"outcome\":\"failure\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, initial, "\"failure\":\"provider_unavailable\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, initial, "synthetic-submit-secret") == null);
+    try std.testing.expect(std.mem.indexOf(u8, initial, "ProviderUnavailable") == null);
+    current.deinit();
+    current = try Engine.openWithKey(std.Io.Threaded.global_single_threaded.io(), allocator, path, key);
+    defer current.deinit();
+    const restarted = try browserTestImportOutcome(current, "submit-restart-query", "submit-failure", "source-1", "store-one");
+    defer allocator.free(restarted);
+    try std.testing.expect(std.mem.indexOf(u8, restarted, "\"outcome\":\"failure\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, restarted, "synthetic-submit-secret") == null);
+    try std.testing.expectEqual(@as(usize, 0), current.pending_browser_imports.items.len);
     try std.testing.expectEqual(@as(usize, 0), current.state.accounts.items.len);
     try std.testing.expectEqual(@as(usize, 0), current.state.grants.items.len);
     try std.testing.expectEqual(@as(usize, 0), current.fixture_browser_identity_submissions);

@@ -81,6 +81,14 @@ test("Connect outcome rejects wrong operation, context and malformed authority w
   assert.throws(() => validateHealthResponse(response({ capabilities: { source_connection: true, production_export: false, connect_recovery: "true" } }), "health-1"));
 });
 
+test("import recovery health capability is optional, boolean and production-safe", () => {
+  const health = validateHealthResponse(response({ capabilities: { source_connection: true, production_export: false, import_recovery: true } }), "health-1");
+  assert.equal(health.capabilities.import_recovery, true);
+  assert.equal(health.capabilities.production_export, false);
+  assert.equal(validateHealthResponse(response(), "health-1").capabilities.import_recovery, undefined);
+  assert.throws(() => validateHealthResponse(response({ capabilities: { source_connection: true, production_export: false, import_recovery: "true" } }), "health-1"));
+});
+
 test("Import outcome query and replies are operation-bound, typed and redacted", () => {
   const adapter = getAdapter("codex");
   const query = makeEnvelope({ requestId: "correlation", sourceId: "source", adapter, method: "browser.importOutcome", extra: { operationId: "original-import", context: { storeId: "container-4", firstPartyDomain: "" }, provenance } });

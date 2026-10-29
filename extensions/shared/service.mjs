@@ -296,12 +296,17 @@ export class BrowserService {
     if (budget && (budget.items >= 8 || this.monotonicNow() >= budget.deadline)) throw new AcquisitionError("startup_budget_exhausted");
     const request = makeEnvelope({ requestId: this.randomId(), sourceId: source.sourceId, adapter, method: "browser.importOutcome", extra: { operationId, context: sourceContext(source, adapter), provenance: { browser: this.browserKind, extensionId: this.api.runtime.id } } }, { allowFixture: this.allowFixture });
     if (budget) budget.items++;
-    const response = await sendNativeRequest(this.api, request, { ...this.nativeOptions, healthEnvelope: makeHealthEnvelope(this.randomId(), { browser: this.browserKind, extensionId: this.api.runtime.id }), timeoutMs: Math.min(this.nativeOptions?.timeoutMs ?? 10000, Math.max(1, Math.floor(budget ? budget.deadline - this.monotonicNow() : 10000))) });
+    const response = await sendNativeRequest(this.api, request, { ...this.nativeOptions, healthEnvelope: makeHealthEnvelope(this.randomId(), { browser: this.browserKind, extensionId: this.api.runtime.id }), onHealth: health => { if (health.capabilities.import_recovery !== true) throw new AcquisitionError("import_outcome_unknown"); }, timeoutMs: Math.min(this.nativeOptions?.timeoutMs ?? 10000, Math.max(1, Math.floor(budget ? budget.deadline - this.monotonicNow() : 10000))) });
     return validateImportOutcome(response, request.id, source.sourceId, operationId);
   }
 
   async recoverImport(source, adapter, pending) {
-    const outcome = await this.importOutcome(source, adapter, pending.id);
+    let outcome;
+    try { outcome = await this.importOutcome(source, adapter, pending.id); }
+    catch (error) {
+      if (error instanceof AcquisitionError && error.code === "import_outcome_unknown" && (await this.states())[source.sourceId] !== "pending_disconnect") await this.setState(source, "completion_unknown");
+      throw error;
+    }
     if (!(await this.metadata()).some(entry => entry.sourceId === source.sourceId && entry.adapter === source.adapter && sameSourceContext(entry, sourceContext(source, adapter), adapter))) throw new AcquisitionError("source_not_connected");
     const requests = await this.requests();
     if (JSON.stringify(requests[source.sourceId]) !== JSON.stringify(pending)) throw new AcquisitionError("uncertain_operation");
@@ -687,6 +692,6 @@ export class BrowserService {
 }
 
 export function publicError(error) {
-    const allowed = new Set(["provider_permission_required", "open_provider_tab", "cookie_store_unavailable", "source_not_connected", "select_source_context", "disconnect_pending", "connect_outcome_unknown", "source_authority_changed", "uncertain_operation", "startup_budget_exhausted", "operation_in_progress", "source_limit_reached", "native_host_unavailable", "incompatible_native_host", "daemon_rejected_request", "grant_export_unproven", "storage_reader_unproven"]);
+    const allowed = new Set(["provider_permission_required", "open_provider_tab", "cookie_store_unavailable", "source_not_connected", "select_source_context", "disconnect_pending", "connect_outcome_unknown", "import_outcome_unknown", "source_authority_changed", "uncertain_operation", "startup_budget_exhausted", "operation_in_progress", "source_limit_reached", "native_host_unavailable", "incompatible_native_host", "daemon_rejected_request", "grant_export_unproven", "storage_reader_unproven"]);
   return { ok: false, code: error instanceof AcquisitionError && allowed.has(error.code) ? error.code : "request_failed" };
 }

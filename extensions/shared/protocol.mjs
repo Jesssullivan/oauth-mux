@@ -254,8 +254,9 @@ export function validateHealthResponse(response, requestId, expectedChannel = CH
   const result = response.result;
   fields(result, ["status", "custody_available", "provider_access", "protocolVersion", "channel", "capabilities"], ["status", "custody_available", "provider_access", "protocolVersion", "channel", "capabilities"]);
   if (result.protocolVersion !== PROTOCOL_VERSION || result.channel !== expectedChannel) fail("incompatible_native_host");
-  fields(result.capabilities, ["source_connection", "production_export", "connect_recovery"], ["source_connection", "production_export"]);
+  fields(result.capabilities, ["source_connection", "production_export", "connect_recovery", "import_recovery"], ["source_connection", "production_export"]);
   optional(result.capabilities, "connect_recovery", boolean);
+  optional(result.capabilities, "import_recovery", boolean);
   if (!["ready", "repair_required"].includes(result.status) || typeof result.custody_available !== "boolean" || result.custody_available !== (result.status === "ready") || result.provider_access !== false || result.capabilities.source_connection !== true || result.capabilities.production_export !== false) fail("invalid_native_response");
-  return { status: result.status, custody_available: result.custody_available, provider_access: false, protocolVersion: result.protocolVersion, channel: result.channel, capabilities: { source_connection: true, production_export: false, ...(Object.hasOwn(result.capabilities, "connect_recovery") ? { connect_recovery: result.capabilities.connect_recovery } : {}) } };
+  return { status: result.status, custody_available: result.custody_available, provider_access: false, protocolVersion: result.protocolVersion, channel: result.channel, capabilities: { source_connection: true, production_export: false, ...(Object.hasOwn(result.capabilities, "connect_recovery") ? { connect_recovery: result.capabilities.connect_recovery } : {}), ...(Object.hasOwn(result.capabilities, "import_recovery") ? { import_recovery: result.capabilities.import_recovery } : {}) } };
 }

@@ -98,9 +98,13 @@ The engine lane must complete all of these before changing any production
    admission, and materialization. Quarantine ambiguous identity/rotation and
    never restore spent credentials. Browser-bound grants stay browser-bound.
 
-The current engine join is outside this lane and remains incomplete. The native
-host's validation and forwarding path is therefore not production enrollment
-evidence.
+The synthetic fixture join above is implemented in `src/engine.zig` and covered
+by provider-free engine tests. Durable authority survives restart, and an
+identity-submission failure becomes a terminal redacted failure before any
+worker-local capsule can be retained or enrolled late. This remains experimental
+and unshipped: production adapters stay disabled, and neither the native
+validation/forwarding path nor these synthetic joins are production enrollment,
+provider compatibility, or live-continuity evidence.
 
 ## Extension join requirements
 
@@ -109,8 +113,13 @@ production acquisition blocked, use selected attended context, and project cooki
 events without reading their values. It must retain only opaque source metadata
 and secret-free pending mutation identities, never capsules. Retries keep the
 original stable identity; superseding disconnects retain their own intent and do
-not replay an uncertain import. Reconcile and cookie-triggered work first query a
-retained import's outcome. Pending remains `completion_unknown`, success becomes
+not replay an uncertain import. Optional health capability `import_recovery`
+advertises the read-only outcome query, never export or usable account authority.
+The extension checks that capability on the same native-health exchange before
+posting `browser.importOutcome`; an older daemon without it receives no outcome
+call, while the original request stays `completion_unknown` without a provider or
+cookie read. Reconcile and cookie-triggered work otherwise query the retained
+import's outcome before capture. Pending remains `completion_unknown`, success becomes
 `grant_submitted`, and failure becomes `grant_failed`; only a subsequent fresh
 reconcile may capture a new capsule. Query errors and wrong source/operation
 replies retain the original request. Provider proof and daemon receipts, not a

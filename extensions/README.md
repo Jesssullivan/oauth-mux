@@ -286,7 +286,11 @@ usable grant, renewal ownership or application capability.
 
 `browser.importOutcome` similarly resolves an uncertain `browser.importGrant` by
 its original request ID and exact source/provenance/context, using a fresh query
-correlation ID and no capsule. Its strict result is `pending`, `success` or
+correlation ID and no capsule. Optional health capability `import_recovery`
+advertises this read-only path without enabling export. The extension checks it
+on the same native-health exchange before posting the query; older daemons receive
+no outcome call, and the original request stays `completion_unknown` without a
+provider/cookie read or replay. Its strict result is `pending`, `success` or
 `failure`; failures expose only fixed redacted categories and source-generation
 changes cannot complete a late import. Reconcile and cookie-triggered work query
 the retained operation before considering capture. Pending stays

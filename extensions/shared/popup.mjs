@@ -29,6 +29,7 @@ const messages = {
   select_source_context: "Open the connected provider context you want to manage, then try again.",
   disconnect_pending: "Removal is pending. Select its saved context to inspect the unresolved operation before retrying Disconnect.",
   connect_outcome_unknown: "The original Connect outcome is unknown. Removal remains pending. Omux can check a retained operation on a recovery-capable host; historical requests cannot be recovered this way. Retrying does not cancel a delayed Connect. Connect would authorize acquisition again.",
+  import_outcome_unknown: "This Omux version cannot check the original account import. Its request remains pending without replaying browser authorization. Update Omux to recover the outcome.",
   source_authority_changed: "The original Connect completed, but its authority is no longer current. Removal remains pending. Check this source in Omux; recovery cannot renew or remove a different authorization generation.",
   uncertain_operation: "A previous operation has not been confirmed. Omux has kept its identity; retrying a different operation cannot establish its original outcome.",
 };

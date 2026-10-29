@@ -22,14 +22,14 @@ function event() {
   return { addListener(listener) { listeners.add(listener); }, removeListener(listener) { listeners.delete(listener); }, emit(...values) { for (const listener of [...listeners]) listener(...values); }, get size() { return listeners.size; } };
 }
 
-function nativePort({ messages = [], healthMessages = [], channel = "release", nativeFailure = false, reply = true, mutationReply, connectRecovery = false } = {}) {
+function nativePort({ messages = [], healthMessages = [], channel = "release", nativeFailure = false, reply = true, mutationReply, connectRecovery = false, importRecovery = false } = {}) {
   const port = { onMessage: event(), onDisconnect: event(), disconnected: false, postMessage(message) {
     (message.method === "browser.health" ? healthMessages : messages).push(structuredClone(message));
     queueMicrotask(() => {
       if (port.disconnected) return;
       if (nativeFailure && message.method !== "browser.health") port.onDisconnect.emit();
       else if (reply) {
-        const response = message.method !== "browser.health" && mutationReply ? mutationReply(message) : { version: 1, id: message.id, result: message.method === "browser.health" ? { status: "ready", custody_available: true, provider_access: false, protocolVersion: 1, channel, capabilities: { source_connection: true, production_export: false, ...(connectRecovery ? { connect_recovery: true } : {}) } } : { accepted: true } };
+        const response = message.method !== "browser.health" && mutationReply ? mutationReply(message) : { version: 1, id: message.id, result: message.method === "browser.health" ? { status: "ready", custody_available: true, provider_access: false, protocolVersion: 1, channel, capabilities: { source_connection: true, production_export: false, ...(connectRecovery ? { connect_recovery: true } : {}), ...(importRecovery ? { import_recovery: true } : {}) } } : { accepted: true } };
         if (response === null) port.onDisconnect.emit();
         else port.onMessage.emit(response);
       }
@@ -1334,11 +1334,11 @@ test("real popup fences removal feedback for another saved context and drops van
   }, command => command.command === "health" ? popupHealth : command.command === "disconnect" ? new Promise(resolve => { resolveRemoval = resolve; }) : popupStatus(sources));
 });
 
-function importOutcomeMock() {
+function importOutcomeMock({ importRecovery = true } = {}) {
   const mock = browserMock();
   const daemon = { outcomes: new Map(), overrides: new Map(), disconnectQueries: false };
   const fail = (message, code) => ({ version: 1, id: message.id, error: { code, message: "Synthetic refusal" } });
-  mock.api.runtime.connectNative = () => nativePort({ messages: mock.messages, mutationReply(message) {
+  const connectNative = () => nativePort({ messages: mock.messages, importRecovery, mutationReply(message) {
     const params = message.params;
     if (message.method === "browser.importGrant") {
       daemon.outcomes.set(message.id, { outcome: "pending", source_id: params.sourceId, operation_id: message.id, source_generation: "1" });
@@ -1353,6 +1353,7 @@ function importOutcomeMock() {
     }
     return { version: 1, id: message.id, result: { accepted: true } };
   } });
+  mock.api.runtime.connectNative = connectNative;
   const restart = () => new BrowserService({ api: mock.api, browserKind: "firefox", allowFixture: true, randomId: (() => { let id = 0; return () => `import-restart-${++id}`; })(), monotonicNow: () => 0 });
   const complete = (operationId, outcome) => {
     const original = daemon.outcomes.get(operationId);
@@ -1360,7 +1361,7 @@ function importOutcomeMock() {
       ? { ...original, outcome, revision: "2", account_id: "opaque-account", grant_id: "opaque-grant", grant_generation: "1" }
       : { ...original, outcome, revision: "2", failure: "provider_unavailable" });
   };
-  return { ...mock, daemon, restart, complete };
+  return { ...mock, daemon, restart, complete, connectNative };
 }
 
 async function startUncertainImport(mock) {
@@ -1444,6 +1445,27 @@ test("import outcome disconnect retains the original operation and never falls b
   assert.equal(mock.messages.at(-1).method, "browser.importOutcome");
   assert.equal(mock.messages.filter(message => message.method === "browser.importGrant").length, 1);
   assert.equal(JSON.stringify(mock.persisted).includes(fakeValue), false);
+});
+
+test("older daemon retains import uncertainty without an unsupported outcome call or credential read", async () => {
+  const mock = importOutcomeMock();
+  const { source, pending } = await startUncertainImport(mock);
+  const reads = mock.cookieQueries.length;
+  mock.api.runtime.connectNative = () => nativePort({ messages: mock.messages });
+  for (let attempt = 0; attempt < 2; attempt++) {
+    await assert.rejects(mock.restart().command({ command: "reconcile", adapter: "fixture" }), fails("import_outcome_unknown"));
+    assert.deepEqual(mock.persisted.omuxSourceRequestsV1[source.sourceId], pending);
+    assert.equal(mock.persisted.omuxSourceStatesV1[source.sourceId], "completion_unknown");
+  }
+  assert.equal(mock.messages.filter(message => message.method === "browser.importOutcome").length, 0);
+  assert.equal(mock.messages.filter(message => message.method === "browser.importGrant").length, 1);
+  assert.equal(mock.cookieQueries.length, reads);
+  assert.equal(JSON.stringify(mock.persisted).includes(fakeValue), false);
+  mock.api.runtime.connectNative = mock.connectNative;
+  mock.complete(pending.id, "success");
+  assert.deepEqual(await mock.restart().command({ command: "reconcile", adapter: "fixture" }), { ok: true, status: "grant_submitted" });
+  assert.equal(mock.messages.filter(message => message.method === "browser.importOutcome").length, 1);
+  assert.equal(mock.cookieQueries.length, reads);
 });
 
 function connectOutcomeMock(selectedAdapter = "codex") {
