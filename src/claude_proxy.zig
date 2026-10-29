@@ -3,6 +3,7 @@
 //! This is not existing-process attachment, client retry deduplication, OAuth
 //! subscription support, or live continuity evidence.
 const std = @import("std");
+const builtin = @import("builtin");
 const c = @import("c");
 const control = @import("control.zig");
 const transport = @import("transport.zig");
@@ -10,6 +11,7 @@ const transport = @import("transport.zig");
 const anthropic_audience = "https://api.anthropic.com";
 
 extern "c" fn socketpair(domain: c_int, kind: c_int, protocol: c_int, pair: *[2]c_int) c_int;
+extern "c" fn getpeereid(fd: c_int, uid: *c.uid_t, gid: *c.gid_t) c_int;
 
 pub const Limits = struct {
     pub const header_bytes = 16 * 1024;
@@ -582,8 +584,32 @@ fn freeRequest(allocator: std.mem.Allocator, request: Request) void {
     allocator.free(request.anthropic_version);
 }
 
+fn verifyPeerUidAs(fd: c_int, expected_uid: c.uid_t) !void {
+    switch (builtin.os.tag) {
+        .linux => {
+            const sol_socket = 1;
+            const so_peercred = 17;
+            const Credentials = extern struct { pid: c.pid_t, uid: c.uid_t, gid: c.gid_t };
+            var peer: Credentials = undefined;
+            var len: c.socklen_t = @sizeOf(Credentials);
+            if (c.getsockopt(fd, sol_socket, so_peercred, &peer, &len) != 0 or len != @sizeOf(Credentials) or peer.uid != expected_uid) return error.PeerRejected;
+        },
+        .macos => {
+            var peer_uid: c.uid_t = undefined;
+            var peer_gid: c.gid_t = undefined;
+            if (getpeereid(fd, &peer_uid, &peer_gid) != 0 or peer_uid != expected_uid) return error.PeerRejected;
+        },
+        else => return error.PeerRejected,
+    }
+}
+
+fn verifyPeerUid(fd: c_int) !void {
+    return verifyPeerUidAs(fd, c.getuid());
+}
+
 fn handleConnection(server: *Server, fd: c_int) void {
     defer _ = c.close(fd);
+    verifyPeerUid(fd) catch return;
     const until: std.Io.Clock.Timestamp = .fromNow(server.io, .{ .clock = .awake, .raw = .fromMilliseconds(Limits.request_ms) });
     var random: [64]u8 = undefined;
     server.io.randomSecure(&random) catch return;
@@ -699,6 +725,10 @@ pub const Server = struct {
             if (ready == 0 or fds[0].revents & c.POLLIN == 0) continue;
             const fd = c.accept(self.listener, null, null);
             if (fd < 0) continue;
+            verifyPeerUid(fd) catch {
+                _ = c.close(fd);
+                continue;
+            };
             nonblocking(fd) catch {
                 _ = c.close(fd);
                 continue;
@@ -884,6 +914,15 @@ const DispatchProbe = struct {
         return error.UnexpectedDispatch;
     }
 };
+
+test "loopback kernel peer credentials require the exact local user" {
+    var fixture = try SocketFixture.init();
+    defer fixture.deinit();
+    try verifyPeerUid(fixture.pair[0]);
+    try verifyPeerUid(fixture.pair[1]);
+    try std.testing.expectError(error.PeerRejected, verifyPeerUidAs(fixture.pair[0], c.getuid() + 1));
+    try std.testing.expectError(error.PeerRejected, verifyPeerUidAs(fixture.pair[1], c.getuid() + 1));
+}
 
 test "bad socket authentication returns local 401 with zero adapter or upstream dispatch" {
     const allocator = std.testing.allocator;

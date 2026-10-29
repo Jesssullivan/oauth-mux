@@ -670,6 +670,14 @@ fn readConfig(allocator: std.mem.Allocator, path: []const u8, create_parent: boo
 }
 
 fn readConfigWithBudget(allocator: std.mem.Allocator, path: []const u8, create_parent: bool, budget: ?Budget) !Snapshot {
+    return readConfigWithBudgetAndCustody(allocator, path, create_parent, false, budget);
+}
+
+fn readAdapterConfigWithBudget(allocator: std.mem.Allocator, adapter: Adapter, path: []const u8, create_parent: bool, budget: ?Budget) !Snapshot {
+    return readConfigWithBudgetAndCustody(allocator, path, create_parent, adapter == .claude, budget);
+}
+
+fn readConfigWithBudgetAndCustody(allocator: std.mem.Allocator, path: []const u8, create_parent: bool, private: bool, budget: ?Budget) !Snapshot {
     const parent = openParentWithBudget(allocator, path, create_parent, budget) catch |err| switch (err) {
         error.ParentMissing => return .{ .bytes = try allocator.alloc(u8, 0) },
         else => return err,
@@ -677,7 +685,7 @@ fn readConfigWithBudget(allocator: std.mem.Allocator, path: []const u8, create_p
     defer close(parent);
     const name = try allocator.dupeSentinel(u8, std.fs.path.basename(path), 0);
     defer allocator.free(name);
-    return readAtWithBudget(allocator, parent, name, false, maximum_config, budget);
+    return readAtWithBudget(allocator, parent, name, private, maximum_config, budget);
 }
 
 fn chooseConfig(allocator: std.mem.Allocator, options: Options) ![]u8 {
@@ -971,13 +979,13 @@ fn revokeCapabilityWithBudget(allocator: std.mem.Allocator, directory: c.fd_t, o
     }
 }
 
-fn cleanTemporary(allocator: std.mem.Allocator, record: Record, budget: ?Budget) !void {
+fn cleanTemporary(allocator: std.mem.Allocator, adapter: Adapter, record: Record, budget: ?Budget) !void {
     try checkBudget(budget);
     const parent = try openParentWithBudget(allocator, record.config_path, false, budget);
     defer close(parent);
     const name = try temporaryName(allocator, std.fs.path.basename(record.config_path), record.transaction);
     defer allocator.free(name);
-    const current = try readAtWithBudget(allocator, parent, name, false, maximum_config, budget);
+    const current = try readAtWithBudget(allocator, parent, name, adapter == .claude, maximum_config, budget);
     defer current.deinit(allocator);
     if (current.existed) {
         try checkBudget(budget);
@@ -991,21 +999,23 @@ fn cleanTemporary(allocator: std.mem.Allocator, record: Record, budget: ?Budget)
 /// A noncooperating editor can race the final comparison and rename. Retained
 /// encrypted before/after states support inspection and conflict recovery.
 fn applyConfig(allocator: std.mem.Allocator, record: Record) !void {
-    return applyConfigWithBudget(allocator, record, null);
+    return applyConfigWithBudget(allocator, .git, record, null);
 }
 
-fn applyConfigWithBudget(allocator: std.mem.Allocator, record: Record, budget: ?Budget) !void {
+fn applyConfigWithBudget(allocator: std.mem.Allocator, adapter: Adapter, record: Record, budget: ?Budget) !void {
     try checkBudget(budget);
+    const private = adapter == .claude;
+    if (private and record.after_existed and record.after_mode != 0o600) return error.UnsafePrivatePath;
     const parent = try openParentWithBudget(allocator, record.config_path, true, budget);
     defer close(parent);
     const name = try allocator.dupeSentinel(u8, std.fs.path.basename(record.config_path), 0);
     defer allocator.free(name);
-    const current = try readAtWithBudget(allocator, parent, name, false, maximum_config, budget);
+    const current = try readAtWithBudget(allocator, parent, name, private, maximum_config, budget);
     defer current.deinit(allocator);
     if (current.matches(record.after_existed, record.after_mode, record.after)) return;
     if (!current.matches(record.before_existed, record.before_mode, record.before)) return error.IntegrationConflict;
     if (!record.after_existed) {
-        const check = try readAtWithBudget(allocator, parent, name, false, maximum_config, budget);
+        const check = try readAtWithBudget(allocator, parent, name, private, maximum_config, budget);
         defer check.deinit(allocator);
         if (!check.matches(record.before_existed, record.before_mode, record.before) or check.gid != current.gid) return error.IntegrationConflict;
         try checkBudget(budget);
@@ -1026,7 +1036,7 @@ fn applyConfigWithBudget(allocator: std.mem.Allocator, record: Record, budget: ?
             close(previous);
             return err;
         };
-        validateFile(status, false) catch |err| {
+        validateFile(status, private) catch |err| {
             close(previous);
             return err;
         };
@@ -1053,13 +1063,13 @@ fn applyConfigWithBudget(allocator: std.mem.Allocator, record: Record, budget: ?
     }
     if (fd < 0) return error.ConfigWriteFailed;
     defer close(fd);
-    try validateFile(try statFile(fd), false);
+    try validateFile(try statFile(fd), private);
     try checkBudget(budget);
     if (c.ftruncate(fd, 0) != 0 or c.fchmod(fd, 0o600) != 0) return error.ConfigWriteFailed;
     try writeAllWithBudget(fd, record.after, budget);
     try checkBudget(budget);
     if (c.fsync(fd) != 0) return error.ConfigSyncFailed;
-    const check = try readAtWithBudget(allocator, parent, name, false, maximum_config, budget);
+    const check = try readAtWithBudget(allocator, parent, name, private, maximum_config, budget);
     defer check.deinit(allocator);
     if (!check.matches(record.before_existed, record.before_mode, record.before) or check.gid != current.gid) return error.IntegrationConflict;
     try checkBudget(budget);
@@ -1116,7 +1126,8 @@ fn completeWithNativeCustody(io: std.Io, allocator: std.mem.Allocator, directory
     const budget = Budget.from(io, options);
     try budget.check();
     if (enforce_native_custody) try requireNativeRecordCustody(options, record);
-    const current = try readConfigWithBudget(allocator, record.config_path, false, budget);
+    if (options.adapter == .claude and record.after_existed and record.after_mode != 0o600) return error.UnsafePrivatePath;
+    const current = try readAdapterConfigWithBudget(allocator, options.adapter, record.config_path, false, budget);
     defer current.deinit(allocator);
     if (!current.matches(record.before_existed, record.before_mode, record.before) and !current.matches(record.after_existed, record.after_mode, record.after)) return .conflict;
     var final = record;
@@ -1125,7 +1136,7 @@ fn completeWithNativeCustody(io: std.Io, allocator: std.mem.Allocator, directory
             if (enforce_native_custody) try requireNativeCustody(options, .install);
             if (!std.crypto.timing_safe.eql([64]u8, record.capability, options.capability)) return .conflict;
             try ensureCapability(io, allocator, directory, options, record.capability);
-            try applyConfigWithBudget(allocator, record, budget);
+            try applyConfigWithBudget(allocator, options.adapter, record, budget);
             final.phase = .installed;
         },
         .pending_remove => {
@@ -1135,7 +1146,7 @@ fn completeWithNativeCustody(io: std.Io, allocator: std.mem.Allocator, directory
             // changing configuration, rather than discovering the conflict only
             // when revoking the current generation's capability afterward.
             if (!std.crypto.timing_safe.eql([64]u8, record.capability, options.capability)) return .conflict;
-            try applyConfigWithBudget(allocator, record, budget);
+            try applyConfigWithBudget(allocator, options.adapter, record, budget);
             try revokeCapabilityWithBudget(allocator, directory, options, record.capability, budget);
             final.phase = .removed;
             final.original = "";
@@ -1144,7 +1155,7 @@ fn completeWithNativeCustody(io: std.Io, allocator: std.mem.Allocator, directory
         .installed => return .installed,
         .removed => return .removed,
     }
-    try cleanTemporary(allocator, record, budget);
+    try cleanTemporary(allocator, options.adapter, record, budget);
     final.before = "";
     final.after = "";
     try save(io, allocator, directory, options, final);
@@ -1153,7 +1164,7 @@ fn completeWithNativeCustody(io: std.Io, allocator: std.mem.Allocator, directory
 
 fn verifyInstalled(allocator: std.mem.Allocator, options: Options, record: Record, budget: ?Budget) !void {
     try checkBudget(budget);
-    const current = try readConfigWithBudget(allocator, record.config_path, false, budget);
+    const current = try readAdapterConfigWithBudget(allocator, options.adapter, record.config_path, false, budget);
     defer current.deinit(allocator);
     if (!current.existed) return error.IntegrationConflict;
     const removed = switch (options.adapter) {
@@ -1355,7 +1366,7 @@ pub fn install(io: std.Io, allocator: std.mem.Allocator, requested_options: Opti
     const config_path = try chooseConfigWithBudget(allocator, options, budget);
     defer allocator.free(config_path);
     try checkCompletion(allocator, options.adapter, .install, config_path);
-    const before = try readConfigWithBudget(allocator, config_path, false, budget);
+    const before = try readAdapterConfigWithBudget(allocator, options.adapter, config_path, false, budget);
     defer before.deinit(allocator);
     const capability_path = try std.fmt.allocPrint(allocator, "{s}/integrations/{s}.capability", .{ options.state_dir, @tagName(options.adapter) });
     defer allocator.free(capability_path);
@@ -1410,7 +1421,7 @@ pub fn remove(io: std.Io, allocator: std.mem.Allocator, options: Options) !Outco
         },
         .installed => {},
     }
-    const before = try readConfigWithBudget(allocator, loaded.record.config_path, false, budget);
+    const before = try readAdapterConfigWithBudget(allocator, options.adapter, loaded.record.config_path, false, budget);
     defer before.deinit(allocator);
     const restored = switch (options.adapter) {
         .git => try git.removeConfig(allocator, before.bytes, loaded.record.installed, loaded.record.original),
@@ -1455,7 +1466,7 @@ pub const LegacyCustodyForTest = if (builtin.is_test) struct {
             existing.deinit(allocator);
             return error.FixtureCustodyAlreadyPresent;
         }
-        const before = try readConfigWithBudget(allocator, config_path, false, budget);
+        const before = try readAdapterConfigWithBudget(allocator, options.adapter, config_path, false, budget);
         defer before.deinit(allocator);
         const capability_path = try std.fmt.allocPrint(allocator, "{s}/integrations/{s}.capability", .{ options.state_dir, @tagName(options.adapter) });
         defer allocator.free(capability_path);
@@ -1809,6 +1820,113 @@ test "native config installation preserves permissions, encrypts backups and rem
     try std.testing.expectEqualStrings(original ++ "[core]\n editor = fixture-editor\n", restored.bytes);
     try std.testing.expectEqual(@as(c.mode_t, 0o640), restored.mode);
     try std.testing.expectError(error.AdapterNotInstalled, paths.readCapability(allocator, fixture.options.state_dir, "git"));
+}
+
+test "Claude settings require 0600 before configuration capability or listener activation" {
+    var fixture = try Fixture.init();
+    defer fixture.deinit();
+    const allocator = std.testing.allocator;
+    var options = fixture.options;
+    options.adapter = .claude;
+    options.claude_activation = .{
+        .authenticated_proxy_available = true,
+        .scoped_credentials_available = true,
+        .native_renewal_retired = true,
+        .safe_preacceptance_handoff = true,
+    };
+    const config = try chooseConfig(allocator, options);
+    defer allocator.free(config);
+    const original = "{\"theme\":\"dark\",\"env\":{\"KEEP\":\"yes\"}}";
+    try fixture.write(config, original, 0o644);
+    try std.testing.expectError(error.UnsafePrivatePath, install(std.testing.io, allocator, options));
+    const refused = try readConfig(allocator, config, false);
+    defer refused.deinit(allocator);
+    try std.testing.expectEqualStrings(original, refused.bytes);
+    try std.testing.expectEqual(@as(c.mode_t, 0o644), refused.mode);
+    try std.testing.expectError(error.AdapterNotInstalled, paths.readCapability(allocator, options.state_dir, "claude"));
+
+    // Only the operator's explicit mode repair admits the reversible install.
+    try fixture.write(config, original, 0o600);
+    const installed = try install(std.testing.io, allocator, options);
+    defer installed.deinit(allocator);
+    const after = try readConfig(allocator, config, false);
+    defer after.deinit(allocator);
+    try std.testing.expectEqual(@as(c.mode_t, 0o600), after.mode);
+    try std.testing.expect(std.mem.indexOf(u8, after.bytes, "KEEP") != null);
+    const capability = try paths.readCapability(allocator, options.state_dir, "claude");
+    defer {
+        std.crypto.secureZero(u8, capability);
+        allocator.free(capability);
+    }
+
+    try fixture.write(config, after.bytes, 0o644);
+    try std.testing.expectError(error.UnsafePrivatePath, recover(std.testing.io, allocator, options));
+    try std.testing.expectError(error.UnsafePrivatePath, remove(std.testing.io, allocator, options));
+    const widened = try readConfig(allocator, config, false);
+    defer widened.deinit(allocator);
+    try std.testing.expectEqualStrings(after.bytes, widened.bytes);
+    try std.testing.expectEqual(@as(c.mode_t, 0o644), widened.mode);
+    const retained = try paths.readCapability(allocator, options.state_dir, "claude");
+    defer {
+        std.crypto.secureZero(u8, retained);
+        allocator.free(retained);
+    }
+    try std.testing.expectEqualStrings(capability, retained);
+
+    try fixture.write(config, after.bytes, 0o600);
+    try std.testing.expectEqual(Recovery.installed, try recover(std.testing.io, allocator, options));
+    const removed = try remove(std.testing.io, allocator, options);
+    defer removed.deinit(allocator);
+    const restored = try readConfig(allocator, config, false);
+    defer restored.deinit(allocator);
+    try std.testing.expectEqual(@as(c.mode_t, 0o600), restored.mode);
+    try std.testing.expect(std.mem.indexOf(u8, restored.bytes, "KEEP") != null);
+    try std.testing.expect(std.mem.indexOf(u8, restored.bytes, "ANTHROPIC_AUTH_TOKEN") == null);
+    try std.testing.expectError(error.AdapterNotInstalled, paths.readCapability(allocator, options.state_dir, "claude"));
+}
+
+test "Claude broad mode recovery record cannot publish capability or alter settings" {
+    var fixture = try Fixture.init();
+    defer fixture.deinit();
+    const allocator = std.testing.allocator;
+    var options = fixture.options;
+    options.adapter = .claude;
+    const config = try chooseConfig(allocator, options);
+    defer allocator.free(config);
+    const original = "{\"env\":{\"KEEP\":\"yes\"}}";
+    try fixture.write(config, original, 0o600);
+    const edit = try claude.installLoopback(allocator, original, "http://127.0.0.1:7413", &options.capability, .{
+        .authenticated_proxy_available = true,
+        .scoped_credentials_available = true,
+        .native_renewal_retired = true,
+        .safe_preacceptance_handoff = true,
+    });
+    defer edit.deinit(allocator);
+    const record: Record = .{
+        .phase = .pending_install,
+        .original_existed = true,
+        .before_existed = true,
+        .after_existed = true,
+        .original_mode = 0o600,
+        .before_mode = 0o600,
+        .after_mode = 0o644,
+        .capability = options.capability,
+        .transaction = try transactionId(std.testing.io),
+        .config_path = config,
+        .original = original,
+        .installed = edit.content,
+        .before = original,
+        .after = edit.content,
+    };
+    const custody = try Custody.acquire(allocator, options);
+    try save(std.testing.io, allocator, custody.directory, options, record);
+    custody.deinit();
+    try std.testing.expectError(error.UnsafePrivatePath, recover(std.testing.io, allocator, options));
+    const current = try readConfig(allocator, config, false);
+    defer current.deinit(allocator);
+    try std.testing.expectEqualStrings(original, current.bytes);
+    try std.testing.expectEqual(@as(c.mode_t, 0o600), current.mode);
+    try std.testing.expectError(error.AdapterNotInstalled, paths.readCapability(allocator, options.state_dir, "claude"));
 }
 
 test "missing native config is deleted on removal and XDG existing configuration is honored" {
