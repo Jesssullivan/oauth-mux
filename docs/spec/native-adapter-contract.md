@@ -75,19 +75,22 @@ The separate manual `//delivery:installed_codex_live_continuity_test` harness ha
 an explicit golden acceptance path. After a nonempty accepted native/tool turn it
 requires safe detach, exact-selector reattach and a second safe detach in the same
 process, then accepted-history cold resume. Two ordinary attached native threads
-must be observed with requests in flight together. On the primary thread, a
-provider-originated pre-acceptance HTTP 401, 403 or 429 must reject the original
-account and complete through at most one different alternate while the secondary
-thread retains its original account and route generation. The primary PID,
-process witness, native owner/thread and history store must remain unchanged;
-the primary route generation must advance. The complete pre-handoff response
-history must be inspectable text/plaintext tool history without encrypted
-content, opaque tool arguments, file IDs, compaction or incremental response
-references.
+must have one audit observation with both distinct requests issued/accepted and
+pending simultaneously. On the primary thread, a provider-originated
+pre-acceptance HTTP 401, 403 or 429 must reject the original account and complete
+through at most one different alternate while the secondary thread retains its
+original account and route generation. The primary PID, process witness, native
+owner/thread and history store must remain unchanged; the primary route
+generation must advance. The complete pre-handoff response history must be
+inspectable text/plaintext tool history without encrypted content, opaque tool
+arguments, file IDs, compaction or incremental response references. Tool argument
+strings are bounded, strictly parsed JSON and receive the same recursive
+portability checks; malformed or duplicate-key hiding places refuse.
 
 The golden path then requires one accepted stream to end in a native
-response-stream-disconnected event after a bounded printf tool call and output,
-with the request abandoned and no alternate. A fresh no-tool turn must complete
+response-stream-disconnected event after exactly one parsed `printf` argv and
+exact nonce output, with no additional tool/exec work, with the request abandoned
+and no alternate. A fresh no-tool turn must complete
 without changing that audit record, repeating its request/tool identity or
 repeating its input/output. The receipt therefore covers six submitted turns,
 five accepted completions and two observed tool calls, including the ambiguous

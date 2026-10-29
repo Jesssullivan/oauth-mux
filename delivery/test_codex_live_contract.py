@@ -483,6 +483,28 @@ class LiveContractTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             fixture.validate_receipt(golden_receipt())
 
+    def test_concurrency_requires_both_requests_pending_in_the_same_observation(self):
+        def record(identity, state, alternate=None):
+            return {"request_id": identity, "first": {"state": state}, "alternate": alternate}
+        for main_state, second_state in (("issued", "issued"), ("accepted", "accepted"),
+                                         ("rejected", "issued")):
+            main = record("main", main_state, {"state": "accepted"} if main_state == "rejected" else None)
+            second = record("second", second_state)
+            self.assertTrue(fixture.native_requests_in_flight(main, True, second, True))
+        for main, second in (
+            (record("main", "issued"), record("second", "completed")),
+            (record("main", "completed"), record("second", "issued")),
+            (record("main", "rejected", {"state": "completed"}), record("second", "issued")),
+        ):
+            self.assertFalse(fixture.native_requests_in_flight(main, True, second, True))
+        self.assertFalse(fixture.native_requests_in_flight(
+            record("main", "issued"), False, record("second", "issued"), True))
+        self.assertFalse(fixture.native_requests_in_flight(
+            record("main", "issued"), True, record("second", "issued"), False))
+        with self.assertRaises(ValueError):
+            fixture.native_requests_in_flight(record("same", "issued"), True,
+                                              record("same", "issued"), True)
+
     def test_provider_handoff_classifier_requires_real_safe_rejection_shape(self):
         def record(status):
             return {"request_id": "fixture-request", "first": {
@@ -565,14 +587,83 @@ class LiveContractTest(unittest.TestCase):
         self.assertIsNone(self.scenario.ambiguous_tool_turn(history(ambiguous_events), self.previous,
                                                               prompt, output))
 
+    def test_tool_classifier_rejects_shell_chaining_extra_work_and_inexact_output(self):
+        prompt, output = fixture.submitted_tool_prompt("OMUX_INITIAL_DONE", "3" * 32)
+        call = {"type": "response_item", "payload": {"type": "function_call", "name": "shell",
+            "call_id": "fixture-call", "arguments": json.dumps({"command": ["printf", output]})}}
+        result = {"type": "response_item", "payload": {"type": "function_call_output",
+            "call_id": "fixture-call", "output": {"output": output}}}
+        events = completed_events()
+        events[0]["payload"]["content"][0]["text"] = prompt
+        events[1:1] = [call, result]
+        bad_arguments = [
+            {"command": ["sh", "-c", "printf " + output + "; printf " + output]},
+            {"command": ["printf", output, output]},
+            {"command": ["printf", output], "env": {"fixture": "extra"}},
+            {"command": ["printf", output], "with_escalated_permissions": True},
+        ]
+        for arguments in bad_arguments:
+            changed = copy.deepcopy(events)
+            changed[1]["payload"]["arguments"] = json.dumps(arguments)
+            with self.subTest(arguments=arguments), self.assertRaises(ValueError):
+                self.scenario.completed_turn(history(changed), self.previous, "OMUX_A_DONE", prompt, output)
+        for raw in ('{"command":["printf","unterminated"]',
+                    '{"command":["printf"],"command":["printf"]}'):
+            changed = copy.deepcopy(events)
+            changed[1]["payload"]["arguments"] = raw
+            with self.subTest(raw=raw), self.assertRaises(ValueError):
+                self.scenario.completed_turn(history(changed), self.previous, "OMUX_A_DONE", prompt, output)
+        for bad_output in ({"output": output + output}, {"output": output, "success": False},
+                           {"output": output, "metadata": {"stdout": output + output}}):
+            changed = copy.deepcopy(events)
+            changed[2]["payload"]["output"] = bad_output
+            with self.subTest(output=bad_output), self.assertRaises(ValueError):
+                self.scenario.completed_turn(history(changed), self.previous, "OMUX_A_DONE", prompt, output)
+        extra_call = copy.deepcopy(events)
+        extra_call.insert(3, copy.deepcopy(call))
+        self.assertIsNone(self.scenario.completed_turn(history(extra_call), self.previous,
+                                                        "OMUX_A_DONE", prompt, output))
+        reversed_tools = copy.deepcopy(events)
+        reversed_tools[1], reversed_tools[2] = reversed_tools[2], reversed_tools[1]
+        self.assertIsNone(self.scenario.completed_turn(history(reversed_tools), self.previous,
+                                                        "OMUX_A_DONE", prompt, output))
+        changed = copy.deepcopy(events)
+        changed.append({"type": "event_msg", "payload": {"type": "exec_command_begin",
+            "call_id": "fixture-call", "command": ["printf", "unexpected"]}})
+        with self.assertRaises(ValueError):
+            self.scenario.completed_turn(history(changed), self.previous, "OMUX_A_DONE", prompt, output)
+        changed = copy.deepcopy(events)
+        changed.append({"type": "event_msg", "payload": {"type": "exec_command_begin",
+            "call_id": "other", "command": ["printf", output]}})
+        self.assertIsNone(self.scenario.completed_turn(history(changed), self.previous,
+                                                        "OMUX_A_DONE", prompt, output))
+        changed = copy.deepcopy(events)
+        changed.extend({"type": "event_msg", "payload": {"type": kind, "call_id": "fixture-call",
+            "command": ["printf", output], "exit_code": 0}} for kind in
+            ("exec_command_begin", "exec_command_begin"))
+        self.assertIsNone(self.scenario.completed_turn(history(changed), self.previous,
+                                                        "OMUX_A_DONE", prompt, output))
+
     def test_opaque_or_incremental_native_context_fails_cross_account_portability(self):
         prompt, output = fixture.submitted_tool_prompt("OMUX_INITIAL_DONE", "2" * 32)
+        def tool_history(arguments):
+            return history([{"type": "response_item", "payload": {
+                "type": "function_call", "name": "shell", "call_id": "fixture", "arguments": arguments}}])
+        self.scenario.require_portable_history(tool_history(json.dumps({
+            "command": ["printf", output], "metadata": {"portable": [True, {"text": "plain"}]}})))
         for field in ("encrypted_content", "encrypted_function_args", "file_id", "previous_response_id"):
-            value = history([{"type": "response_item", "payload": {
-                "type": "function_call", "name": "shell", "call_id": "fixture",
-                "arguments": json.dumps({field: "opaque", "command": output})}}])
+            value = tool_history(json.dumps({field: "opaque", "command": output}))
             with self.subTest(field=field), self.assertRaises(ValueError):
                 self.scenario.require_portable_history(value)
+            nested = tool_history(json.dumps({"command": ["printf", output],
+                "nested": [{"still_nested": {field: "opaque"}}]}))
+            with self.subTest(field=field, nested=True), self.assertRaises(ValueError):
+                self.scenario.require_portable_history(nested)
+        for raw in ('{"command":["printf","unterminated"]',
+                    '{"command":["printf"],"command":["printf"]}',
+                    json.dumps({"command": ["printf", output], "padding": "x" * 65536})):
+            with self.subTest(raw_length=len(raw)), self.assertRaises(ValueError):
+                self.scenario.require_portable_history(tool_history(raw))
         with self.assertRaises(ValueError):
             self.scenario.require_portable_history(history([{"type": "compacted", "payload": {}}]))
 

@@ -454,6 +454,76 @@ def immutable_audit_record(record):
     return result
 
 
+def bounded_json_object(raw, message):
+    require(isinstance(raw, str) and 0 < len(raw) <= 65536, message)
+    value = json.loads(raw, object_pairs_hook=tui.strict_object)
+    require(isinstance(value, dict), message)
+    return value
+
+
+def intended_printf_arguments(raw, expected_tool):
+    arguments = bounded_json_object(raw, "live tool arguments must be one bounded JSON object")
+    metadata_fields = {"command", "workdir", "timeout_ms", "yield_time_ms", "max_output_tokens",
+                       "login", "tty", "with_escalated_permissions", "justification"}
+    require(set(arguments) <= metadata_fields and arguments.get("command") == ["printf", expected_tool],
+            "live tool argv was not exactly one bounded printf")
+    for field in ("timeout_ms", "yield_time_ms", "max_output_tokens"):
+        require(field not in arguments or (type(arguments[field]) is int
+                and 0 <= arguments[field] <= 86400000), "live tool timing or output bound differs")
+    for field in ("login", "tty"):
+        require(field not in arguments or type(arguments[field]) is bool,
+                "live tool terminal selector differs")
+    require(arguments.get("with_escalated_permissions", False) is False
+            and ("workdir" not in arguments or (isinstance(arguments["workdir"], str)
+                and 0 < len(arguments["workdir"]) <= 4096 and "\x00" not in arguments["workdir"]))
+            and ("justification" not in arguments or (isinstance(arguments["justification"], str)
+                and len(arguments["justification"]) <= 1024)),
+            "live tool metadata exceeded its bounded non-execution profile")
+    return arguments
+
+
+def exact_tool_output(value, expected_tool):
+    if isinstance(value, str) and value != expected_tool:
+        value = bounded_json_object(value, "live tool output must be exact bounded text or JSON")
+    if isinstance(value, str):
+        require(value == expected_tool, "live tool output was not exactly the selected nonce")
+        return value
+    require(isinstance(value, dict)
+            and set(value) <= {"output", "metadata", "success", "structured_content", "meta"}
+            and value.get("output") == expected_tool and value.get("success") is not False
+            and value.get("structured_content") is None and value.get("meta") is None,
+            "live tool output contained extra or mismatched content")
+    metadata = value.get("metadata")
+    require(metadata is None or (isinstance(metadata, dict)
+            and set(metadata) <= {"exit_code", "duration_seconds", "timed_out", "exit_status", "signal"}
+            and metadata.get("exit_code", 0) == 0 and metadata.get("timed_out") is not True
+            and metadata.get("signal") is None), "live tool execution metadata differs")
+    if isinstance(metadata, dict):
+        require(type(metadata.get("exit_code", 0)) is int
+                and ("duration_seconds" not in metadata or isinstance(metadata["duration_seconds"], (int, float))
+                     and not isinstance(metadata["duration_seconds"], bool) and metadata["duration_seconds"] >= 0)
+                and ("exit_status" not in metadata or metadata["exit_status"] in ("exited", "success")),
+                "live tool numeric or exit metadata differs")
+    return expected_tool
+
+
+def attempt_in_flight(attempt):
+    return isinstance(attempt, dict) and attempt.get("state") in ("issued", "accepted")
+
+
+def native_requests_in_flight(main_record, main_pending, second_record, second_pending):
+    require(isinstance(main_record, dict) and isinstance(second_record, dict)
+            and isinstance(main_record.get("request_id"), str)
+            and isinstance(second_record.get("request_id"), str)
+            and main_record["request_id"] != second_record["request_id"],
+            "concurrent observations lack independent request identities")
+    main_active = (attempt_in_flight(main_record.get("first"))
+                   or attempt_in_flight(main_record.get("alternate")))
+    second_active = (attempt_in_flight(second_record.get("first"))
+                     or attempt_in_flight(second_record.get("alternate")))
+    return (main_active and second_active and main_pending is True and second_pending is True)
+
+
 class LiveScenario:
     def __init__(self, manifest, runtime_kind="retained", runtime_pin=None, *, golden=False):
         self.manifest = manifest
@@ -583,7 +653,7 @@ class LiveScenario:
     def turn_observations(self, current, previous, expected_prompt, expected_tool=None):
         require(current[3].startswith(previous[3]), "live accepted history prefix changed")
         observed = {"user": [], "assistant": [], "completed": [], "usage": [],
-                    "calls": [], "outputs": [], "tool_events": [],
+                    "calls": [], "outputs": [], "tool_events": [], "exec_events": [],
                     "failures": 0, "aborts": 0, "eof": 0}
         for line in current[3][len(previous[3]):].splitlines():
             item = json.loads(line, object_pairs_hook=tui.strict_object)
@@ -612,22 +682,32 @@ class LiveScenario:
                             "live tool call identity differs")
                     observed["tool_events"].append((kind, call_id))
                     if kind == "function_call":
-                        arguments = body.get("arguments")
-                        require(body.get("name") == "shell" and isinstance(arguments, str)
-                                and "printf" in arguments and expected_tool in arguments,
-                                "live tool call was not the selected bounded printf")
-                        observed["calls"].append((call_id, arguments))
+                        require(body.get("name") == "shell", "live tool was not the selected shell")
+                        intended_printf_arguments(body.get("arguments"), expected_tool)
+                        observed["calls"].append((call_id, body["arguments"]))
                     else:
-                        output = json.dumps(body.get("output"), sort_keys=True, separators=(",", ":"))
-                        require(expected_tool in output, "live tool output nonce differs")
+                        output = exact_tool_output(body.get("output"), expected_tool)
                         observed["outputs"].append((call_id, output))
             if item.get("type") == "event_msg":
                 kind = body.get("type", "")
                 require(isinstance(kind, str), "live native event identity differs")
                 require("approval" not in kind and "patch" not in kind and "web_search" not in kind,
                         "live proof observed a routine prompt or unselected tool")
-                require(expected_tool is not None or not any(part in kind for part in
-                        ("exec_command", "tool_call")), "live text turn observed tool work")
+                if any(part in kind for part in ("exec_command", "tool_call")):
+                    require(expected_tool is not None
+                            and kind in ("exec_command_begin", "exec_command_end"),
+                            "live proof observed an unselected tool event")
+                    call_id = body.get("call_id")
+                    require(isinstance(call_id, str) and 0 < len(call_id) <= 256
+                            and body.get("command") == ["printf", expected_tool],
+                            "live exec event argv differs")
+                    if kind == "exec_command_end":
+                        require(body.get("exit_code") == 0 and type(body.get("exit_code")) is int
+                                and body.get("stdout", expected_tool) == expected_tool
+                                and body.get("aggregated_output", expected_tool) == expected_tool
+                                and body.get("stderr", "") == "",
+                                "live exec event output or exit status differs")
+                    observed["exec_events"].append((kind, call_id))
                 if kind == "task_complete":
                     observed["completed"].append(body)
                 if kind == "stream_error":
@@ -652,6 +732,16 @@ class LiveScenario:
                 "native tool call identity was repeated")
         self.tool_call_ids.update(call_ids + output_ids)
 
+    def matching_exec_events(self, observed, allow_unterminated):
+        events = observed["exec_events"]
+        if not events:
+            return True
+        if len(observed["calls"]) != 1:
+            return False
+        call_id = observed["calls"][0][0]
+        begin, end = ("exec_command_begin", call_id), ("exec_command_end", call_id)
+        return events == [begin, end] or (allow_unterminated and events == [begin])
+
     def completed_turn(self, current, previous, marker, expected_prompt, expected_tool=None):
         observed = self.turn_observations(current, previous, expected_prompt, expected_tool)
         complete = (len(observed["user"]) == 1 and len(observed["assistant"]) == 1
@@ -666,7 +756,7 @@ class LiveScenario:
             complete = complete and len(observed["calls"]) == 1 and len(observed["tool_events"]) == 2 \
                 and observed["tool_events"][0] == ("function_call", observed["calls"][0][0]) \
                 and observed["tool_events"][1] == ("function_call_output", observed["calls"][0][0]) \
-                and len(observed["outputs"]) == 1
+                and len(observed["outputs"]) == 1 and self.matching_exec_events(observed, False)
         return observed if complete else None
 
     def ambiguous_tool_turn(self, current, previous, expected_prompt, expected_tool):
@@ -675,6 +765,7 @@ class LiveScenario:
                 and len(observed["calls"]) == 1 and len(observed["outputs"]) == 1
                 and observed["tool_events"] == [("function_call", observed["calls"][0][0]),
                                                 ("function_call_output", observed["calls"][0][0])]
+                and self.matching_exec_events(observed, True)
                 and observed["eof"] == 1 and observed["failures"] == 1
                 and observed["aborts"] <= 1 and len(observed["usage"]) <= 1):
             return observed
@@ -698,7 +789,12 @@ class LiveScenario:
             item = json.loads(line, object_pairs_hook=tui.strict_object)
             require(item.get("type") != "compacted", "cross-account history was compacted")
             if item.get("type") == "response_item":
-                inspect(item.get("payload"))
+                payload = item.get("payload")
+                if isinstance(payload, dict) and payload.get("type") == "function_call":
+                    arguments = bounded_json_object(payload.get("arguments"),
+                        "cross-account tool arguments must be one bounded JSON object")
+                    inspect(arguments)
+                inspect(payload)
 
     def first_accepted_history(self, cli, home, thread, terminal, endpoint, observed):
         require(self.initial_accepted is None, "initial accepted turn cannot repeat")
@@ -892,7 +988,8 @@ class LiveScenario:
                 main_done = (isinstance(main_record.get("alternate"), dict)
                              and accepted_completed_attempt(main_record["alternate"], self.accounts))
                 second_done = accepted_completed_attempt(second_record["first"], self.accounts)
-                if not (main_done and second_done):
+                if native_requests_in_flight(main_record, main_audit["pending_requests"],
+                                             second_record, second_audit["pending_requests"]):
                     overlap = True
                 if main_done and second_done:
                     status, alternate_account = provider_rejection_handoff(
