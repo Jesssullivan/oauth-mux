@@ -14,7 +14,7 @@ export function sendNativeRequest(api, envelope, { timeoutMs = 10000, setTimer =
       port?.onMessage.removeListener(onMessage);
       port?.onDisconnect.removeListener(onDisconnect);
       // Closing transport cannot cancel a delayed daemon operation or establish
-      // its outcome. Retained identity alone does not make Connect idempotent.
+      // its outcome. Recovery uses the retained identity's read-only outcome query.
       if (port) {
         try { port.disconnect(); } catch { /* A disconnected port needs no cleanup. */ }
       }

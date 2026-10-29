@@ -15,6 +15,7 @@ let storedSources = [];
 const messages = {
   connected_schema_unproven: "Browser context connected. Account import is not yet available for this provider.",
   grant_submitted: "Account access submitted to Omux for identity verification.",
+  grant_failed: "Account import failed. Reconcile to retry with fresh browser authorization; the original capsule is not replayed.",
   disconnected: "Disconnect acknowledged for the selected context. This does not prove a later authorization in Omux is absent. Access from other sources is preserved.",
   provider_permission_required: "Allow access to this provider to connect its browser context.",
   open_provider_tab: "Open this provider's account tab in a regular browser window, then try again.",
@@ -32,7 +33,7 @@ const messages = {
   uncertain_operation: "A previous operation has not been confirmed. Omux has kept its identity; retrying a different operation cannot establish its original outcome.",
 };
 const labels = {
-  connection: { connected: "Connected", disconnected: "Disconnected", pending: "Pending", unavailable: "Unavailable", select_source_context: "Select provider context", pending_connection: "Connection pending", connected_schema_unproven: "Connected", grant_submitted: "Connected", completion_unknown: "Confirmation pending", pending_disconnect: "Disconnect pending" },
+  connection: { connected: "Connected", disconnected: "Disconnected", pending: "Pending", unavailable: "Unavailable", select_source_context: "Select provider context", pending_connection: "Connection pending", connected_schema_unproven: "Connected", grant_submitted: "Connected", grant_failed: "Import failed", completion_unknown: "Confirmation pending", pending_disconnect: "Disconnect pending" },
   identity: { verified: "Verified", pending: "Verification pending", unverified: "Not verified", unavailable: "Not available" },
   grant: { usable: "Ready", unavailable: "Not available", unproven: "Not established", pending: "Verification pending", expired: "Expired", browser_required: "Browser required", blocked_pending_schema_proof: "Import not available" },
 };

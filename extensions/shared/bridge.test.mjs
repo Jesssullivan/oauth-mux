@@ -101,6 +101,7 @@ test("source requests require selected context and imports cannot cross store or
   const cases = [
     ["browser.connect", {}],
     ["browser.connectOutcome", { operationId: "operation" }],
+    ["browser.importOutcome", { operationId: "operation" }],
     ["browser.reconcile", {}],
     ["browser.disconnect", {}],
     ["browser.observation", { observation: { resource: "fixture.calls", unit: "calls", value: 1, observedAt: 1000 } }],
@@ -326,7 +327,7 @@ test("cookie event projection never reads the secret value, including blocked pr
   const eventCookie = cookie();
   Object.defineProperty(eventCookie, "value", { get() { throw new Error("cookie event secret must not be read"); } });
   assert.deepEqual(projectCookieChange({ removed: false, cookie: eventCookie }, fixtureOptions), { adapter: "fixture", storeId: "container-4", removed: false });
-  for (const partitionKey of [null, "", "https://fixture.invalid", {}, { topLevelSite: fixture.origin }]) {
+  for (const partitionKey of [null, "", "https://fixture.invalid", {}, { topLevelSite: adapter.origin }]) {
     assert.equal(projectCookieChange({ removed: false, cookie: cookie({ partitionKey }) }, fixtureOptions), null);
   }
   assert.equal(projectCookieChange({ removed: false, cookie: eventCookie }), null);
@@ -1333,6 +1334,118 @@ test("real popup fences removal feedback for another saved context and drops van
   }, command => command.command === "health" ? popupHealth : command.command === "disconnect" ? new Promise(resolve => { resolveRemoval = resolve; }) : popupStatus(sources));
 });
 
+function importOutcomeMock() {
+  const mock = browserMock();
+  const daemon = { outcomes: new Map(), overrides: new Map(), disconnectQueries: false };
+  const fail = (message, code) => ({ version: 1, id: message.id, error: { code, message: "Synthetic refusal" } });
+  mock.api.runtime.connectNative = () => nativePort({ messages: mock.messages, mutationReply(message) {
+    const params = message.params;
+    if (message.method === "browser.importGrant") {
+      daemon.outcomes.set(message.id, { outcome: "pending", source_id: params.sourceId, operation_id: message.id, source_generation: "1" });
+      return fail(message, "OperationIndeterminate");
+    }
+    if (message.method === "browser.importOutcome") {
+      const original = daemon.outcomes.get(params.operationId);
+      if (!original) return fail(message, "NotFound");
+      if (original.source_id !== params.sourceId) return fail(message, "OperationIdConflict");
+      if (daemon.disconnectQueries) return null;
+      return { version: 1, id: message.id, result: daemon.overrides.get(params.operationId) ?? original };
+    }
+    return { version: 1, id: message.id, result: { accepted: true } };
+  } });
+  const restart = () => new BrowserService({ api: mock.api, browserKind: "firefox", allowFixture: true, randomId: (() => { let id = 0; return () => `import-restart-${++id}`; })(), monotonicNow: () => 0 });
+  const complete = (operationId, outcome) => {
+    const original = daemon.outcomes.get(operationId);
+    daemon.outcomes.set(operationId, outcome === "success"
+      ? { ...original, outcome, revision: "2", account_id: "opaque-account", grant_id: "opaque-grant", grant_generation: "1" }
+      : { ...original, outcome, revision: "2", failure: "provider_unavailable" });
+  };
+  return { ...mock, daemon, restart, complete };
+}
+
+async function startUncertainImport(mock) {
+  await assert.rejects(mock.service.command({ command: "connect", adapter: "fixture" }), fails("daemon_rejected_request"));
+  const source = structuredClone(mock.persisted.omuxSourceMetadataV1[0]);
+  const pending = structuredClone(mock.persisted.omuxSourceRequestsV1[source.sourceId]);
+  assert.equal(pending.method, "browser.importGrant");
+  assert.equal(mock.persisted.omuxSourceStatesV1[source.sourceId], "completion_unknown");
+  return { source, pending };
+}
+
+test("delayed import completion recovers by request ID without replaying or retaining its capsule", async () => {
+  const mock = importOutcomeMock();
+  const { source, pending } = await startUncertainImport(mock);
+  const reads = mock.cookieQueries.length;
+  assert.deepEqual(await mock.service.command({ command: "reconcile", adapter: "fixture" }), { ok: true, status: "completion_unknown" });
+  assert.equal(mock.messages.at(-1).method, "browser.importOutcome");
+  assert.equal(mock.messages.at(-1).params.operationId, pending.id);
+  assert.equal(Object.hasOwn(mock.messages.at(-1).params, "capsule"), false);
+  assert.equal(mock.persisted.omuxSourceRequestsV1[source.sourceId].knownOutcome, "pending");
+  await mock.service.cookieScopeChanged({ adapter: "fixture", storeId: source.storeId, removed: false });
+  assert.equal(mock.messages.at(-1).method, "browser.importOutcome");
+  assert.equal(mock.messages.filter(message => message.method === "browser.importGrant").length, 1);
+  const pendingStatus = await mock.service.command({ command: "status", adapter: "fixture" });
+  assert.equal(pendingStatus.sources[0].pendingOperation, "import");
+  assert.equal(pendingStatus.sources[0].pendingOutcome, "pending");
+  assert.equal(JSON.stringify(pendingStatus).includes(pending.id), false);
+  mock.complete(pending.id, "success");
+  await mock.restart().reconcileSources();
+  assert.equal(mock.persisted.omuxSourceStatesV1[source.sourceId], "grant_submitted");
+  assert.deepEqual(mock.persisted.omuxSourceRequestsV1, {});
+  assert.equal(mock.messages.filter(message => message.method === "browser.importGrant").length, 1);
+  assert.equal(mock.cookieQueries.length, reads);
+  assert.equal(JSON.stringify(mock.persisted).includes(fakeValue), false);
+  const status = await mock.restart().command({ command: "status", adapter: "fixture" });
+  assert.equal(status.grant, "unproven");
+  assert.equal(JSON.stringify(status).includes(fakeValue), false);
+});
+
+test("wrong import outcome operation or source retains uncertainty and blocks capsule replay", async () => {
+  for (const field of ["operation_id", "source_id"]) {
+    const mock = importOutcomeMock();
+    const { source, pending } = await startUncertainImport(mock);
+    const original = mock.daemon.outcomes.get(pending.id);
+    mock.daemon.overrides.set(pending.id, { ...original, [field]: "wrong-operation-or-source" });
+    const before = mock.messages.length;
+    await assert.rejects(mock.restart().command({ command: "reconcile", adapter: "fixture" }), fails("invalid_native_response"));
+    assert.deepEqual(mock.persisted.omuxSourceRequestsV1[source.sourceId], pending);
+    assert.equal(mock.persisted.omuxSourceStatesV1[source.sourceId], "completion_unknown");
+    assert.equal(mock.messages.length, before + 1);
+    assert.equal(mock.messages.at(-1).method, "browser.importOutcome");
+    assert.equal(mock.messages.filter(message => message.method === "browser.importGrant").length, 1);
+  }
+});
+
+test("terminal import failure clears only the original request and a later reconcile captures fresh authority", async () => {
+  const mock = importOutcomeMock();
+  const { source, pending } = await startUncertainImport(mock);
+  mock.complete(pending.id, "failure");
+  assert.deepEqual(await mock.restart().command({ command: "reconcile", adapter: "fixture" }), { ok: true, status: "grant_failed" });
+  assert.equal(mock.persisted.omuxSourceStatesV1[source.sourceId], "grant_failed");
+  assert.deepEqual(mock.persisted.omuxSourceRequestsV1, {});
+  const before = mock.messages.length;
+  await assert.rejects(mock.service.command({ command: "reconcile", adapter: "fixture" }), fails("daemon_rejected_request"));
+  const retry = mock.messages.slice(before).find(message => message.method === "browser.importGrant");
+  assert.ok(retry);
+  assert.notEqual(retry.id, pending.id);
+  assert.equal(mock.messages.filter(message => message.method === "browser.importOutcome").length, 1);
+  assert.equal(JSON.stringify(mock.persisted).includes(fakeValue), false);
+});
+
+test("import outcome disconnect retains the original operation and never falls back to capture", async () => {
+  const mock = importOutcomeMock();
+  const { source, pending } = await startUncertainImport(mock);
+  mock.daemon.disconnectQueries = true;
+  const before = mock.messages.length;
+  await assert.rejects(mock.restart().reconcileSources(), fails("native_host_unavailable"));
+  assert.deepEqual(mock.persisted.omuxSourceRequestsV1[source.sourceId], pending);
+  assert.equal(mock.persisted.omuxSourceStatesV1[source.sourceId], "completion_unknown");
+  assert.equal(mock.messages.length, before + 1);
+  assert.equal(mock.messages.at(-1).method, "browser.importOutcome");
+  assert.equal(mock.messages.filter(message => message.method === "browser.importGrant").length, 1);
+  assert.equal(JSON.stringify(mock.persisted).includes(fakeValue), false);
+});
+
 function connectOutcomeMock(selectedAdapter = "codex") {
   const mock = browserMock({ selectedAdapter });
   const daemon = { revision: 1n, sources: new Map(), receipts: new Map(), lose: new Set(), permission: true, revokeOnBootstrap: false };
@@ -1445,8 +1558,8 @@ test("operation ID reuse with conflicting store context is refused without captu
   mock.api.tabs.query = async () => [{ id: 7, url: "https://chatgpt.com/settings", cookieStoreId: "other-store", incognito: false }];
   mock.api.cookies.getAllCookieStores = async () => [{ id: "other-store", tabIds: [7] }];
   await assert.rejects(mock.restart().command({ command: "reconcile", adapter: "codex" }), fails("daemon_rejected_request"));
-  assert.deepEqual(mock.messages.map(message => message.method), ["browser.connect", "browser.connectOutcome"]);
-  assert.notDeepEqual(mock.messages[1].params.context, mock.messages[0].params.context);
+  assert.deepEqual(mock.messages.map(message => message.method), ["browser.connectOutcome", "browser.connect", "browser.connectOutcome"]);
+  assert.notDeepEqual(mock.messages[2].params.context, mock.messages[1].params.context);
   assert.equal(mock.daemon.receipts.size, 1);
   assert.deepEqual(mock.cookieQueries, []);
 });

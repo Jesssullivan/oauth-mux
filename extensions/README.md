@@ -284,6 +284,17 @@ current and provider permission still holds. Startup and removal never replay
 Connect or a credential capsule. Recovery establishes no verified identity,
 usable grant, renewal ownership or application capability.
 
+`browser.importOutcome` similarly resolves an uncertain `browser.importGrant` by
+its original request ID and exact source/provenance/context, using a fresh query
+correlation ID and no capsule. Its strict result is `pending`, `success` or
+`failure`; failures expose only fixed redacted categories and source-generation
+changes cannot complete a late import. Reconcile and cookie-triggered work query
+the retained operation before considering capture. Pending stays
+`completion_unknown`, success becomes `grant_submitted`, and failure becomes
+`grant_failed`. Terminal failure clears only that original request, so a later
+reconcile may capture fresh authority; query disagreement, transport loss and
+malformed replies retain uncertainty and never replay the capsule.
+
 Revoked permission or explicit saved-context removal can use a committed matching
 generation to send removal with its own operation ID, expected revision and
 generation fence. The retained original identity remains attached until genuine

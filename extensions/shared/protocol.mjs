@@ -7,7 +7,7 @@ export const MAX_MESSAGE_BYTES = 262144;
 export const MAX_SECRET_BYTES = 8192;
 export const MAX_CAPSULE_BYTES = 131072;
 export const SOURCE_METHODS = Object.freeze(["browser.connect", "browser.importGrant", "browser.observation", "browser.reconcile", "browser.disconnect"]);
-const METHODS = new Set([...SOURCE_METHODS, "browser.health", "browser.connectOutcome"]);
+const METHODS = new Set([...SOURCE_METHODS, "browser.health", "browser.connectOutcome", "browser.importOutcome"]);
 const TEXT_ID = /^[A-Za-z0-9._:-]{1,128}$/;
 const SAME_SITES = new Set(["no_restriction", "lax", "strict", "unspecified"]);
 const UNITS = new Set(["calls", "bytes", "seconds", "count", "bytes_per_second"]);
@@ -151,7 +151,7 @@ export function validateEnvelope(envelope, { allowFixture = false } = {}) {
     if (new TextEncoder().encode(JSON.stringify(envelope)).length > MAX_MESSAGE_BYTES) fail("message_too_large");
     return envelope;
   }
-  const required = envelope.method === "browser.importGrant" ? ["capsule"] : envelope.method === "browser.observation" ? ["observation"] : envelope.method === "browser.connectOutcome" ? ["operationId"] : [];
+  const required = envelope.method === "browser.importGrant" ? ["capsule"] : envelope.method === "browser.observation" ? ["observation"] : ["browser.connectOutcome", "browser.importOutcome"].includes(envelope.method) ? ["operationId"] : [];
   const extra = ["browser.connect", "browser.connectOutcome"].includes(envelope.method) ? ["operationId", "expectedRevision"] : envelope.method === "browser.disconnect" ? ["expectedGeneration", "operationId", "expectedRevision"] : required;
   fields(envelope.params, ["sourceId", "adapter", "origin", "context", "provenance", ...extra], ["sourceId", "adapter", "origin", "context", "provenance", ...required]);
   optional(envelope.params, "operationId", value => id(value, 64));
@@ -223,6 +223,26 @@ export function validateConnectOutcome(response, requestId, sourceId, operationI
     if (BigInt(result.connect_revision) > BigInt(result.current_revision)) fail("invalid_native_response");
   } else if (result.connect_generation !== null || result.connect_revision !== null) fail("invalid_native_response");
   if (result.authorized && (result.source_status !== "connected" || result.current_generation === null)) fail("invalid_native_response");
+  return result;
+}
+
+export function validateImportOutcome(response, requestId, sourceId, operationId) {
+  validateResponse(response, requestId);
+  const result = response.result;
+  const common = ["outcome", "source_id", "operation_id", "source_generation"];
+  if (!record(result) || result.source_id !== sourceId || result.operation_id !== operationId || !["pending", "success", "failure"].includes(result.outcome)) fail("invalid_native_response");
+  const keys = result.outcome === "pending" ? common : result.outcome === "success" ? [...common, "revision", "account_id", "grant_id", "grant_generation"] : [...common, "revision", "failure"];
+  fields(result, keys, keys);
+  authorityNumber(result.source_generation, true);
+  if (result.outcome === "pending") return result;
+  authorityNumber(result.revision, true);
+  if (result.outcome === "failure") {
+    if (!["provider_unavailable", "source_changed", "credential_expired", "identity_not_admitted", "identity_unverified"].includes(result.failure)) fail("invalid_native_response");
+    return result;
+  }
+  id(result.account_id);
+  id(result.grant_id);
+  authorityNumber(result.grant_generation, true);
   return result;
 }
 

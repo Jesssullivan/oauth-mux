@@ -80,7 +80,12 @@ The engine lane must complete all of these before changing any production
    fields, context metadata, and a cryptographic capsule digest. Same identity
    plus same intent returns the original receipt; same identity plus a different
    intent conflicts. Lost replies remain indeterminate and cannot replay accepted
-   work or duplicate enrollment.
+   work or duplicate enrollment. A read-only `browser.importOutcome` query uses a
+   fresh correlation ID plus the original operation/request ID and exact source,
+   provenance and context. It returns bounded `pending`, `success` or `failure`
+   metadata without a capsule; terminal failure uses a fixed redacted reason.
+   Source-generation changes fence pending completion and settle it as
+   `source_changed`, while late provider completions cannot enroll after removal.
 3. Materialize only the declared fields in memory, verify identity with the fixed
    HTTPS GET and reviewed response schema, and bind the result to the same source
    context and capsule. Do not follow redirects into caller-selected or different
@@ -104,8 +109,13 @@ production acquisition blocked, use selected attended context, and project cooki
 events without reading their values. It must retain only opaque source metadata
 and secret-free pending mutation identities, never capsules. Retries keep the
 original stable identity; superseding disconnects retain their own intent and do
-not replay an uncertain import. Provider proof and daemon receipts, not a local
-`connected` status, are prerequisites for reporting a verified or usable grant.
+not replay an uncertain import. Reconcile and cookie-triggered work first query a
+retained import's outcome. Pending remains `completion_unknown`, success becomes
+`grant_submitted`, and failure becomes `grant_failed`; only a subsequent fresh
+reconcile may capture a new capsule. Query errors and wrong source/operation
+replies retain the original request. Provider proof and daemon receipts, not a
+local `connected` status, are prerequisites for reporting a verified or usable
+grant.
 
 Focused synthetic coverage lives in `shared/browser-contract.fixture.test.mjs`,
 `shared/bridge.test.mjs`, `src/browser_bridge.zig`, and `src/browser_grant.zig`.

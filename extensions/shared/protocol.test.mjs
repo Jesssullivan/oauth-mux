@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { AcquisitionError, makeEnvelope, makeHealthEnvelope, validateEnvelope, validateHealthResponse, validateConnectOutcome } from "./protocol.mjs";
+import { AcquisitionError, makeEnvelope, makeHealthEnvelope, validateEnvelope, validateHealthResponse, validateConnectOutcome, validateImportOutcome } from "./protocol.mjs";
 import { getAdapter } from "./adapters.mjs";
 import { sendNativeRequest } from "./native.mjs";
 
@@ -79,6 +79,21 @@ test("Connect outcome rejects wrong operation, context and malformed authority w
   assert.equal(health.capabilities.production_export, false);
   assert.equal(validateHealthResponse(response(), "health-1").capabilities.connect_recovery, undefined);
   assert.throws(() => validateHealthResponse(response({ capabilities: { source_connection: true, production_export: false, connect_recovery: "true" } }), "health-1"));
+});
+
+test("Import outcome query and replies are operation-bound, typed and redacted", () => {
+  const adapter = getAdapter("codex");
+  const query = makeEnvelope({ requestId: "correlation", sourceId: "source", adapter, method: "browser.importOutcome", extra: { operationId: "original-import", context: { storeId: "container-4", firstPartyDomain: "" }, provenance } });
+  assert.equal(Object.hasOwn(query.params, "capsule"), false);
+  for (const extra of [{ capsule: {} }, { expectedRevision: "1" }, { expectedGeneration: "1" }]) assert.throws(() => validateEnvelope({ ...query, params: { ...query.params, ...extra } }), failCode("invalid_fields"));
+  const pending = { outcome: "pending", source_id: "source", operation_id: "original-import", source_generation: "3" };
+  const success = { ...pending, outcome: "success", revision: "4", account_id: "opaque-account", grant_id: "opaque-grant", grant_generation: "1" };
+  const failure = { ...pending, outcome: "failure", revision: "4", failure: "provider_unavailable" };
+  const reply = result => ({ version: 1, id: "query", result });
+  assert.equal(validateImportOutcome(reply(pending), "query", "source", "original-import").outcome, "pending");
+  assert.equal(validateImportOutcome(reply(success), "query", "source", "original-import").outcome, "success");
+  assert.equal(validateImportOutcome(reply(failure), "query", "source", "original-import").failure, "provider_unavailable");
+  for (const result of [{ ...pending, source_id: "other" }, { ...pending, operation_id: "other" }, { ...pending, source_generation: "03" }, { ...success, capsule: { value: "synthetic-secret" } }, { ...failure, failure: "synthetic-provider-message" }, { ...pending, outcome: "unknown" }]) assert.throws(() => validateImportOutcome(reply(result), "query", "source", "original-import"));
 });
 
 test("invalid transport deadline refuses without opening a native port", async () => {

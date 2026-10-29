@@ -1,6 +1,6 @@
 import { getAdapter, hostPermission } from "./adapters.mjs";
 import { acquireGrant, projectCookieChange } from "./acquisition.mjs";
-import { AcquisitionError, makeEnvelope, makeHealthEnvelope, validateResponse, validateConnectOutcome, authorityNumber, selectedBrowserContext, validateBrowserContext, sameBrowserContext } from "./protocol.mjs";
+import { AcquisitionError, makeEnvelope, makeHealthEnvelope, validateResponse, validateConnectOutcome, validateImportOutcome, authorityNumber, selectedBrowserContext, validateBrowserContext, sameBrowserContext } from "./protocol.mjs";
 import { sendNativeRequest, requestNativeHealth } from "./native.mjs";
 
 const STORAGE_KEY = "omuxSourceMetadataV1";
@@ -10,7 +10,7 @@ const CLEANUP_CURSOR_KEY = "omuxSourceCleanupCursorV1";
 const RECOVERY_CURSOR_KEY = "omuxConnectRecoveryCursorV1";
 const LIFECYCLE_KEY = "omuxSourceLifecycleV1";
 const DEGRADED = new Set(["cookie_work_overflow", "cleanup_failed", "cleanup_deferred", "reconciliation_failed", "reconciliation_deferred"]);
-const STATES = new Set(["pending_connection", "connected_schema_unproven", "grant_submitted", "completion_unknown", "pending_disconnect"]);
+const STATES = new Set(["pending_connection", "connected_schema_unproven", "grant_submitted", "grant_failed", "completion_unknown", "pending_disconnect"]);
 const COMMANDS = new Set(["connect", "reconcile", "disconnect", "status"]);
 const REQUEST_ID = /^[A-Za-z0-9._:-]{1,64}$/;
 
@@ -33,6 +33,7 @@ function validPendingRequest(value) {
   if (!value || typeof value !== "object" || Array.isArray(value) || typeof value.id !== "string" || !REQUEST_ID.test(value.id) || !["browser.connect", "browser.disconnect", "browser.reconcile", "browser.importGrant"].includes(value.method)) return false;
   const keys = Object.keys(value).sort().join(",");
   if (keys === "id,method") return true;
+  if (value.method === "browser.importGrant" && keys === "id,knownOutcome,method") return value.knownOutcome === "pending";
   if (value.method === "browser.connect" && ["expectedRevision,id,method,operationId", "expectedRevision,id,knownOutcome,method,operationId"].includes(keys)) {
     try { authorityNumber(value.expectedRevision); } catch { return false; }
     return typeof value.operationId === "string" && REQUEST_ID.test(value.operationId) && value.operationId !== value.id && (!Object.hasOwn(value, "knownOutcome") || ["unknown", "committed", "stale"].includes(value.knownOutcome));
@@ -265,6 +266,8 @@ export class BrowserService {
 
   async reconcileSource(source, adapter, method = "browser.reconcile") {
     try {
+      const pending = (await this.requests())[source.sourceId];
+      if (method === "browser.reconcile" && pending?.method === "browser.importGrant") return await this.recoverImport(source, adapter, pending);
       const recovered = await this.send(source, adapter, method, method === "browser.connect" ? { provenance: { browser: this.browserKind, extensionId: this.api.runtime.id } } : {});
       // Outcome recovery is source metadata only; never replay/capture a capsule.
       if (!recovered) await this.capture(source, adapter);
@@ -286,6 +289,35 @@ export class BrowserService {
     const outcome = validateConnectOutcome(response, request.id, source.sourceId, operationId);
     if (outcome.outcome === "committed" && expectedRevision !== undefined && BigInt(outcome.connect_revision) !== BigInt(expectedRevision) + 1n) throw new AcquisitionError("invalid_native_response");
     return outcome;
+  }
+
+  async importOutcome(source, adapter, operationId) {
+    const budget = this.activeBudget;
+    if (budget && (budget.items >= 8 || this.monotonicNow() >= budget.deadline)) throw new AcquisitionError("startup_budget_exhausted");
+    const request = makeEnvelope({ requestId: this.randomId(), sourceId: source.sourceId, adapter, method: "browser.importOutcome", extra: { operationId, context: sourceContext(source, adapter), provenance: { browser: this.browserKind, extensionId: this.api.runtime.id } } }, { allowFixture: this.allowFixture });
+    if (budget) budget.items++;
+    const response = await sendNativeRequest(this.api, request, { ...this.nativeOptions, healthEnvelope: makeHealthEnvelope(this.randomId(), { browser: this.browserKind, extensionId: this.api.runtime.id }), timeoutMs: Math.min(this.nativeOptions?.timeoutMs ?? 10000, Math.max(1, Math.floor(budget ? budget.deadline - this.monotonicNow() : 10000))) });
+    return validateImportOutcome(response, request.id, source.sourceId, operationId);
+  }
+
+  async recoverImport(source, adapter, pending) {
+    const outcome = await this.importOutcome(source, adapter, pending.id);
+    if (!(await this.metadata()).some(entry => entry.sourceId === source.sourceId && entry.adapter === source.adapter && sameSourceContext(entry, sourceContext(source, adapter), adapter))) throw new AcquisitionError("source_not_connected");
+    const requests = await this.requests();
+    if (JSON.stringify(requests[source.sourceId]) !== JSON.stringify(pending)) throw new AcquisitionError("uncertain_operation");
+    const states = await this.states();
+    if (states[source.sourceId] === "pending_disconnect") throw new AcquisitionError("disconnect_pending");
+    if (outcome.outcome === "pending") {
+      requests[source.sourceId] = { ...pending, knownOutcome: "pending" };
+      states[source.sourceId] = "completion_unknown";
+      await this.write({ [REQUEST_KEY]: requests, [STATE_KEY]: states });
+      return { ok: true, status: "completion_unknown" };
+    }
+    const status = outcome.outcome === "success" ? "grant_submitted" : "grant_failed";
+    delete requests[source.sourceId];
+    states[source.sourceId] = status;
+    await this.write({ [REQUEST_KEY]: requests, [STATE_KEY]: states });
+    return { ok: true, status };
   }
 
   async recoverConnect(source, adapter, pending, forRemoval = false) {
@@ -330,6 +362,7 @@ export class BrowserService {
     } else if (pending?.method === "browser.connect" && pending.operationId && ["browser.connect", "browser.reconcile"].includes(method)) {
       return this.recoverConnect(source, adapter, pending);
     }
+    if (pending?.method === "browser.importGrant" && ["browser.importGrant", "browser.reconcile"].includes(method)) return this.recoverImport(source, adapter, pending);
     if (pending?.method === "browser.reconcile" && method === "browser.disconnect") {
       // Reconcile observes current authority without reconnecting or extending
       // it. Resolve only that retained read-only operation before removal.
@@ -504,6 +537,8 @@ export class BrowserService {
 
   async capture(source, adapter) {
     if (adapter.grantExport !== "enabled") return;
+    const pending = (await this.requests())[source.sourceId];
+    if (pending?.method === "browser.importGrant") return this.recoverImport(source, adapter, pending);
     const capsule = await acquireGrant({ adapter, storeId: source.storeId, context: sourceContext(source, adapter), cookies: this.api.cookies, readStorage: this.readStorage, now: this.now, browserKind: this.browserKind });
     // Provider identity is verified by the daemon, not inferred from source IDs.
     await this.send(source, adapter, "browser.importGrant", { capsule });
@@ -591,6 +626,10 @@ export class BrowserService {
         if (states[source.sourceId] === "pending_disconnect") { incomplete = true; continue; }
         const adapter = getAdapter(source.adapter, { allowFixture: this.allowFixture });
         if (!await this.api.permissions.contains({ permissions: ["cookies"], origins: [hostPermission(adapter)] })) { incomplete = true; continue; }
+        if (requests[source.sourceId]?.method === "browser.importGrant") {
+          try { await this.recoverImport(source, adapter, requests[source.sourceId]); } catch (error) { failure ??= error; }
+          continue;
+        }
         if (["completion_unknown", "pending_connection"].includes(states[source.sourceId])) {
           if (requests[source.sourceId]?.method !== "browser.connect" || !requests[source.sourceId].operationId) { incomplete = true; continue; }
           try { await this.recoverConnect(source, adapter, requests[source.sourceId]); } catch (error) { failure ??= error; }

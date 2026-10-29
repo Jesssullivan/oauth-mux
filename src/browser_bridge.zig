@@ -11,7 +11,7 @@ pub const max_secret_bytes = 8 * 1024;
 pub const max_capsule_bytes = 128 * 1024;
 pub const max_json_depth = 32;
 
-pub const Method = enum { health, connect, connect_outcome, import_grant, observation, reconcile, disconnect };
+pub const Method = enum { health, connect, connect_outcome, import_grant, import_outcome, observation, reconcile, disconnect };
 pub const Channel = enum { release, development };
 pub const Provenance = struct {
     browser: []const u8,
@@ -166,8 +166,8 @@ fn identifier(value: std.json.Value, max_len: usize) Error![]const u8 {
 }
 
 fn parseMethod(s: []const u8) Error!Method {
-    const names = [_][]const u8{ "browser.health", "browser.connect", "browser.connectOutcome", "browser.importGrant", "browser.observation", "browser.reconcile", "browser.disconnect" };
-    const methods = [_]Method{ .health, .connect, .connect_outcome, .import_grant, .observation, .reconcile, .disconnect };
+    const names = [_][]const u8{ "browser.health", "browser.connect", "browser.connectOutcome", "browser.importGrant", "browser.importOutcome", "browser.observation", "browser.reconcile", "browser.disconnect" };
+    const methods = [_]Method{ .health, .connect, .connect_outcome, .import_grant, .import_outcome, .observation, .reconcile, .disconnect };
     for (names, methods) |name, method| if (std.mem.eql(u8, s, name)) return method;
     return error.UnsupportedMethod;
 }
@@ -317,7 +317,7 @@ pub fn validateIngress(value: std.json.Value, allow_fixture: bool) Error!Validat
     const extras: []const []const u8 = switch (method) {
         .health => unreachable,
         .connect => &.{},
-        .connect_outcome => &.{"operationId"},
+        .connect_outcome, .import_outcome => &.{"operationId"},
         .import_grant => &.{"capsule"},
         .observation => &.{"observation"},
         .reconcile, .disconnect => &.{},
@@ -325,6 +325,7 @@ pub fn validateIngress(value: std.json.Value, allow_fixture: bool) Error!Validat
     const optional: []const []const u8 = switch (method) {
         .connect => &.{ "operationId", "expectedRevision" },
         .connect_outcome => &.{ "operationId", "expectedRevision" },
+        .import_outcome => &.{"operationId"},
         .disconnect => &.{ "expectedGeneration", "operationId", "expectedRevision" },
         .health => unreachable,
         .import_grant, .observation => extras,
@@ -357,7 +358,7 @@ pub fn validateRequest(value: std.json.Value, allow_fixture: bool, now_unix: i64
     const params = try member(value, "params");
     switch (method) {
         .health => unreachable,
-        .connect, .connect_outcome => {},
+        .connect, .connect_outcome, .import_outcome => {},
         .import_grant => {
             if (declaration.export_capability == .needs_provider_adapter_proof) return error.NeedsProviderAdapterProof;
             const capsule = try member(params, "capsule");
@@ -613,6 +614,21 @@ test "native outcome query and mutation intent preserve exact authority numbers 
     }
 }
 
+test "native import outcome query requires only the original operation identity and source authority" {
+    const query = "{\"version\":1,\"id\":\"query\",\"method\":\"browser.importOutcome\",\"params\":{\"sourceId\":\"source\",\"adapter\":\"codex\",\"origin\":\"https://chatgpt.com\",\"context\":{\"storeId\":\"source-store\"},\"provenance\":{\"browser\":\"chromium\",\"extensionId\":\"extension\",\"channel\":\"release\"},\"operationId\":\"original-import\"}}";
+    var decoded = try decodeRequest(std.testing.allocator, query, false, 1000);
+    defer decoded.deinit();
+    try std.testing.expectEqual(Method.import_outcome, decoded.validated.method);
+    try std.testing.expectEqualStrings("original-import", decoded.validated.operation_id.?);
+    try std.testing.expect(decoded.validated.capsule == null);
+    const rejected = [_][]const u8{
+        "{\"version\":1,\"id\":\"query\",\"method\":\"browser.importOutcome\",\"params\":{\"sourceId\":\"source\",\"adapter\":\"codex\",\"origin\":\"https://chatgpt.com\",\"context\":{\"storeId\":\"source-store\"},\"provenance\":{\"browser\":\"chromium\",\"extensionId\":\"extension\",\"channel\":\"release\"}}}",
+        "{\"version\":1,\"id\":\"query\",\"method\":\"browser.importOutcome\",\"params\":{\"sourceId\":\"source\",\"adapter\":\"codex\",\"origin\":\"https://chatgpt.com\",\"context\":{\"storeId\":\"source-store\"},\"provenance\":{\"browser\":\"chromium\",\"extensionId\":\"extension\",\"channel\":\"release\"},\"operationId\":\"original-import\",\"capsule\":{}}}",
+        "{\"version\":1,\"id\":\"query\",\"method\":\"browser.importOutcome\",\"params\":{\"sourceId\":\"source\",\"adapter\":\"codex\",\"origin\":\"https://chatgpt.com\",\"context\":{\"storeId\":\"source-store\"},\"provenance\":{\"browser\":\"chromium\",\"extensionId\":\"extension\",\"channel\":\"release\"},\"operationId\":\"original-import\",\"expectedRevision\":\"1\"}}",
+    };
+    for (rejected) |payload| try std.testing.expectError(error.InvalidRequest, decodeRequest(std.testing.allocator, payload, false, 1000));
+}
+
 test "native messaging frame rejects truncation, trailing data, oversized lengths" {
     const allocator = std.testing.allocator;
     const frame = try encodeFrame(allocator, fixture_connect);
@@ -745,9 +761,9 @@ test "partition keys require absence or one exact object across native validatio
 }
 
 test "every non-health method requires context and import requires matching capsule context" {
-    const methods = [_][]const u8{ "browser.connect", "browser.connectOutcome", "browser.reconcile", "browser.disconnect", "browser.observation", "browser.importGrant" };
+    const methods = [_][]const u8{ "browser.connect", "browser.connectOutcome", "browser.importOutcome", "browser.reconcile", "browser.disconnect", "browser.observation", "browser.importGrant" };
     for (methods) |method| {
-        const extra: []const u8 = if (std.mem.eql(u8, method, "browser.connectOutcome")) ",\"operationId\":\"operation\"" else if (std.mem.eql(u8, method, "browser.observation")) ",\"observation\":{}" else if (std.mem.eql(u8, method, "browser.importGrant")) ",\"capsule\":{}" else "";
+        const extra: []const u8 = if (std.mem.eql(u8, method, "browser.connectOutcome") or std.mem.eql(u8, method, "browser.importOutcome")) ",\"operationId\":\"operation\"" else if (std.mem.eql(u8, method, "browser.observation")) ",\"observation\":{}" else if (std.mem.eql(u8, method, "browser.importGrant")) ",\"capsule\":{}" else "";
         const payload = try std.fmt.allocPrint(std.testing.allocator, "{{\"version\":1,\"id\":\"request\",\"method\":\"{s}\",\"params\":{{\"sourceId\":\"source-1\",\"adapter\":\"fixture\",\"origin\":\"https://fixture.invalid\",\"provenance\":{{\"channel\":\"release\",\"browser\":\"firefox\",\"extensionId\":\"omux@xoxd.ai\"}}{s}}}}}", .{ method, extra });
         defer std.testing.allocator.free(payload);
         try std.testing.expectError(error.InvalidRequest, decodeRequest(std.testing.allocator, payload, true, 1500));
