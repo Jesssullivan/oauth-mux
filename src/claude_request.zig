@@ -216,9 +216,9 @@ pub const Binding = struct {
         try authenticateClient(self.expected_client_credential, client_credential);
         if (!safePreacceptance(rejection)) return error.UnprovenHandoff;
         if (!self.native_context_reconstructable) return error.NativeContextOpaque;
-        try validateAccess(alternate, now);
         const current = try self.routeForAttempt(request_id, rejected_lease_handle);
         if (!sameDemand(current.demand, alternate.demand)) return error.DemandMismatch;
+        try validateAccess(alternate, now);
         if (std.mem.eql(u8, current.lease_handle, alternate.lease_handle) or
             std.mem.eql(u8, current.account_handle, alternate.account_handle) or
             alternate.route_generation <= current.route_generation) return error.InvalidAlternate;
