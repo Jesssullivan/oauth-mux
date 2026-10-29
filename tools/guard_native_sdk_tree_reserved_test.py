@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import tempfile
 import time
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 import uuid
@@ -32,6 +33,44 @@ class LeaseBoundaries(unittest.TestCase):
                     entry=entry,deadline=until,profile=profile)
                 try: yield state,checkout,lease
                 finally: lease.close()
+
+    def test_sdk_request_accepts_only_system_or_explicit_user_heavy_route(self):
+        import guard_resident_enrollment_profile as enrollment
+
+        def args(manager, containment):
+            return SimpleNamespace(profile=tree.PRODUCER, manager=manager,
+                containment=containment, arguments=tree.COHORTS[tree.PRODUCER],
+                source_dirty='false', source_commit='4' * 40,
+                repository_cache='declared-cache', nixpkgs_source='declared-nixpkgs',
+                reuse_owned_cache=True)
+
+        with patch.object(enrollment, 'repository_inputs', return_value=None):
+            self.assertTrue(tree.request(args('system', None), tree.COHORTS[tree.PRODUCER]))
+            self.assertTrue(tree.request(args('user', 'tinyland-heavy'), tree.COHORTS[tree.PRODUCER]))
+            for manager, containment in [('system', 'tinyland-heavy'), ('user', None),
+                                         ('user', 'system.slice')]:
+                with self.subTest(manager=manager, containment=containment), self.assertRaises(ValueError):
+                    tree.request(args(manager, containment), tree.COHORTS[tree.PRODUCER])
+
+    def test_terminal_facts_require_exact_heavy_receipt_and_properties(self):
+        with self.fixture() as (state, checkout, lease):
+            lease.__enter__()
+            lease.prepare_capture()
+            row, path, digest = self.failed_receipt(state, lease)
+            row['manager'] = 'user'
+            row['containment'] = {'name': 'tinyland-heavy', 'manager': 'user',
+                'slice': 'tinyland-heavy.slice', 'io_weight': '50'}
+            row['observed_properties'].update(Slice='tinyland-heavy.slice', IOWeight='50')
+            self.assertEqual(tree._terminal_facts(row), (lease.entry, lease.deadline))
+            for key, value in [('Slice', 'system.slice'), ('IOWeight', '100'), ('IOWeight', None)]:
+                changed = copy.deepcopy(row)
+                changed['observed_properties'][key] = value
+                with self.subTest(key=key, value=value), self.assertRaises(ValueError):
+                    tree._terminal_facts(changed)
+            changed = copy.deepcopy(row)
+            changed['containment']['slice'] = 'system.slice'
+            with self.assertRaises(ValueError):
+                tree._terminal_facts(changed)
 
     def test_cache_lineage_is_fresh_without_changing_receipt_family(self):
         selected = tree.policy({'execution': {}})

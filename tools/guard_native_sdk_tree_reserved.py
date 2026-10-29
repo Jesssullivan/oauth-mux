@@ -58,8 +58,10 @@ def request(args, arguments):
     allowed = {'profile','manager','arguments','python','systemd_run','systemctl','bazel',
         'closure','bootstrap_closure','zig_sdk','java_home','source_commit','source_dirty',
         'state_dir','initialize_state_dir','coordination_dir','become_file',
-        'reuse_owned_cache','repository_cache','nixpkgs_source'}
-    require(args.manager == 'system' and args.reuse_owned_cache is True
+        'reuse_owned_cache','repository_cache','nixpkgs_source','containment'}
+    manager = (args.manager == 'system' and args.containment is None) or (
+        args.manager == 'user' and args.containment == 'tinyland-heavy')
+    require(manager and args.reuse_owned_cache is True
         and not any(value for name,value in vars(args).items() if name not in allowed)
         and args.source_dirty == 'false')
     pin(args.source_commit,40)
@@ -305,7 +307,10 @@ def validate_qualification_confirmation(outer,confirmation,outer_sha256,outer_by
 
 def _terminal_facts(receipt):
     """Closed prior cohort and kernel bounds, never an SDK readiness verdict."""
-    profile=receipt['profile'];require(profile in PROFILES and receipt['manager'] == 'system')
+    profile=receipt['profile'];manager=receipt['manager'];containment=receipt.get('containment')
+    require(profile in PROFILES and ((manager == 'system' and containment is None) or
+        (manager == 'user' and containment == {'name':'tinyland-heavy','manager':'user',
+            'slice':'tinyland-heavy.slice','io_weight':'50'})))
     lease=receipt['native_sdk_tree_dependency_lease']
     require(type(lease) is dict and set(lease) == {'kind','family','key','namespace','output_base','run_id',
         'checkout','profile','source_commit','graph_sha256','entry_monotonic_ns','deadline_monotonic_ns',
@@ -342,6 +347,8 @@ def _terminal_facts(receipt):
     require(type(observed) is dict and all(observed.get(key) == value for key,value in {
         'MemoryMax':str(MEMORY),'MemorySwapMax':'0','TasksMax':str(TASKS),'PrivateNetwork':'yes',
         'KillMode':'control-group','SendSIGKILL':'yes','OOMPolicy':'kill','RemainAfterExit':'yes'}.items()))
+    if containment is not None:
+        require(observed.get('Slice') == 'tinyland-heavy.slice' and observed.get('IOWeight') == '50')
     token=observed.get('CPUQuotaPerSecUSec')
     match=re.fullmatch(r'([0-9]{1,7}(?:[.][0-9]{1,6})?)(us|ms|s)',token) if type(token) is str else None
     require(match is not None and Decimal(match[1])*{'us':1,'ms':1000,'s':1000000}[match[2]] == 1900000)

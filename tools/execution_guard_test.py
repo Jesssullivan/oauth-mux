@@ -577,6 +577,69 @@ class FakeClock:
 
 
 class GuardTest(unittest.TestCase):
+    def test_heavy_containment_is_user_only_and_preserves_output_and_limits(self):
+        import execution_guard as guard
+        policy = guard.containment_policy('user', 'tinyland-heavy')
+        self.assertEqual(policy, {'Slice': 'tinyland-heavy.slice', 'IOWeight': '50'})
+        self.assertEqual(guard.containment_policy('user', None), {})
+        for manager, selected in [('system', 'tinyland-heavy'), ('user', 'system.slice'),
+                                  ('user', 'PRIVATE-SENTINEL')]:
+            with self.subTest(manager=manager, selected=selected), self.assertRaises(ValueError):
+                guard.containment_policy(manager, selected)
+        unit = 'omux-execution-12345678-1234-4234-8234-123456789abc.service'
+        self.assertTrue(guard.containment_cgroup('/tinyland-heavy.slice/' + unit, unit, policy))
+        for path in ['/system.slice/' + unit, '/tinyland-heavy.slice/other/' + unit,
+                     '/tinyland-heavy.slice.prefix/' + unit]:
+            self.assertFalse(guard.containment_cgroup(path, unit, policy))
+        self.assertTrue(guard.containment_cgroup('/system.slice/' + unit, unit, {}))
+        run = Path('/srv/fast-local/jess/state/codex/omux-integrated-execution-20261005') / unit.removesuffix('.service')
+        command = guard.bazel_command('/declared/bazel', run, ['test', '//:docs_check'])
+        self.assertIn('--output_base=' + str(run / 'output-base'), command)
+        self.assertNotIn(str(run), json.dumps(policy))
+        self.assertEqual(guard.PROPERTIES['MemoryMax'], '4294967296')
+        self.assertEqual(guard.PROPERTIES['TasksMax'], '512')
+        self.assertEqual(guard.PROPERTIES['CPUQuotaPerSecUSec'], '2s')
+        self.assertEqual(guard.PROPERTIES['RuntimeMaxUSec'], '20min')
+
+    def test_heavy_effective_properties_and_cgroup_are_mandatory(self):
+        import execution_guard as guard
+        policy = guard.containment_policy('user', 'tinyland-heavy')
+        with tempfile.TemporaryDirectory() as temporary:
+            service = FakeService(Path(temporary))
+            service.actual.update(policy)
+            guard.verify(service.actual, service.root, manager='user', containment=policy)
+            for key, value in [('Slice', 'system.slice'), ('Slice', 'tinyland-heavy-bazel.slice'),
+                               ('IOWeight', '100'), ('IOWeight', None)]:
+                with self.subTest(key=key, value=value), self.assertRaises(ValueError):
+                    guard.verify({**service.actual, key: value}, service.root,
+                        manager='user', containment=policy)
+            with self.assertRaises(ValueError):
+                guard.verify({key: value for key, value in service.actual.items() if key != 'IOWeight'},
+                    service.root, manager='user', containment=policy)
+        import guard_native_sdk_tree_reserved as tree
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            for key, value in guard.CGROUP.items():
+                (root / key).write_text({'memory.max': '4026531840', 'pids.max': '480'}.get(key, value))
+            (root / 'cpu.max').write_text('190000 100000')
+            actual = {**tree.properties(guard.PROPERTIES), **guard.SANDBOX, **policy,
+                'RuntimeMaxUSec': '19min30s',
+                'InaccessiblePaths': ' '.join(guard.blocked_paths('standard')),
+                'UnsetEnvironment': ' '.join(guard.DELEGATION_ENV)}
+            guard.verify(actual, root, manager='user', profile=tree.PRODUCER,
+                runtime_seconds=1170, containment=policy)
+
+    def test_system_heavy_refusal_precedes_tools_and_diagnostics_hide_values(self):
+        import execution_guard as guard
+        with patch.object(guard, 'immutable') as tools, self.assertRaises(ValueError):
+            guard.main(['--manager', 'system', '--containment', 'tinyland-heavy',
+                        '--', 'test', '//:docs_check'])
+        tools.assert_not_called()
+        diagnostic = guard.rejection_diagnostic(ValueError('PRIVATE-SENTINEL'), 'arguments/profile')
+        self.assertNotIn('PRIVATE-SENTINEL', diagnostic)
+        self.assertEqual(diagnostic,
+            'execution containment rejected; stage=arguments/profile; exception=ValueError')
+
     def test_staged_native_inputs_refuse_before_operator_tool_reads(self):
         from execution_guard import main
         import codex_native_profile as native

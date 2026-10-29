@@ -42,6 +42,23 @@ DIAGNOSTIC_STAGE = 'arguments/profile'
 CONTROLLER_TIMEOUT = 15
 CLEANUP_SECONDS = 15
 CLEANUP_READ_SECONDS = 2
+HEAVY_CONTAINMENT = 'tinyland-heavy'
+HEAVY_SLICE = 'tinyland-heavy.slice'
+HEAVY_PROPERTIES = {'Slice': HEAVY_SLICE, 'IOWeight': '50'}
+
+
+def containment_policy(manager, selected):
+    if selected is None:
+        return {}
+    if selected != HEAVY_CONTAINMENT or manager != 'user':
+        raise ValueError('tinyland-heavy containment requires the user manager')
+    return dict(HEAVY_PROPERTIES)
+
+
+def containment_cgroup(name, unit, policy):
+    if not policy:
+        return name.startswith('/') and '..' not in Path(name).parts and Path(name).name == unit
+    return name == '/' + HEAVY_SLICE + '/' + unit
 
 
 def controller_thread_profile():
@@ -897,7 +914,7 @@ def selected_site_receipt(path, expected_sha256, state_root, coordination_root, 
     return path
 
 
-def verify(actual, cgroup, manager='user', isolation=None, profile='standard', runtime_seconds=None, native_phase2=False):
+def verify(actual, cgroup, manager='user', isolation=None, profile='standard', runtime_seconds=None, native_phase2=False, containment=None):
     import guard_resident_dispatch as resident_dispatch
     import guard_native_acquisition_dispatch as acquisition
     import guard_codex_device_component_profile as component
@@ -979,7 +996,7 @@ def verify(actual, cgroup, manager='user', isolation=None, profile='standard', r
         expected = seed_reserved.properties(PROPERTIES)
         if profile in ('native-file-writer-source-reserved','native-file-writer-models-reserved','native-siwc-catalog-source-reserved','native-siwc-catalog-content-source-reserved','native-siwc-catalog-models-reserved','native-retained-sdk-tree-models-reserved','native-owned-history-cli-reserved','native-owned-history-ordinary-reserved'):
             seed_reserved.verify_runtime(actual.get('RuntimeMaxUSec'),runtime_seconds)
-    for key, value in {**expected, **(isolation or SANDBOX)}.items():
+    for key, value in {**expected, **(isolation or SANDBOX), **(containment or {})}.items():
         if key == 'RuntimeMaxUSec' and (profile in ('yoga-controller-delivery', 'yoga-install-inputs','yoga-sealed-workspace-stage', 'codex-native') or
                 profile in ('standard', 'codex-live', *resident_dispatch.PROFILES, resident_dispatch.SETUP_PROFILE, *acquisition.PROFILES, *component.PROFILES, *seed_reserved.PROFILES) and runtime_seconds is not None):
             import yoga_delivery_settings as delivery_settings
@@ -1014,7 +1031,7 @@ def verify(actual, cgroup, manager='user', isolation=None, profile='standard', r
             raise ValueError('host environment file mask missing')
     else:
         hidden = {path.lstrip('-') for path in actual.get('InaccessiblePaths', '').split()}
-        if not set(blocked_paths(profile)).issubset(hidden):
+        if not set(blocked_paths('standard' if containment and seed_proof else profile)).issubset(hidden):
             raise ValueError('manager and Nix socket isolation rejected')
     if profile == 'site':
         from guard_site_profile import required_masks
@@ -3505,10 +3522,12 @@ def _main(argv, admission_resources, retirement_resources):
     parser.add_argument('--codex-fresh-runtime-sha256')
     parser.add_argument('--codex-fresh-runtime-bytes',type=int)
     parser.add_argument('--manager', choices=('user', 'system'), default='user')
+    parser.add_argument('--containment', choices=(HEAVY_CONTAINMENT,))
     parser.add_argument('--become-file', type=Path)
     parser.add_argument('--reuse-owned-cache', action='store_true')
     parser.add_argument('arguments', nargs=argparse.REMAINDER)
     args = parser.parse_args(argv)
+    containment = containment_policy(args.manager, args.containment)
     if args.profile == 'native-sdk-carrier-seal-reserved':
         delivery_entry_deadline_ns = delivery_entry_monotonic_ns + 3660 * 10**9
     if (args.site_reference_bundle is not None or args.site_reference_bundle_sha256 is not None) and (
@@ -4367,7 +4386,7 @@ def _main(argv, admission_resources, retirement_resources):
                 if args.site_nixpkgs_source is not None:
                     cache_inputs['site_nixpkgs_source'] = str(args.site_nixpkgs_source)
                 cache_profile = {'limits': PROPERTIES, 'isolation': isolation,
-                                 'inaccessible_paths': blocked_paths(args.profile) if args.manager == 'user' else
+                                 'inaccessible_paths': blocked_paths(mask_profile if containment else args.profile) if args.manager == 'user' else
                                      (['/etc/environment'] if args.profile in ('installed-browser', 'site') else []),
                                  'temporary_filesystem_masks': system_masks(profile=mask_profile) if args.manager == 'system' else None,
                                  'system_identity': {'PrivateUsers': 'no', 'CapabilityBoundingSet': '',
@@ -4379,6 +4398,8 @@ def _main(argv, admission_resources, retirement_resources):
                                                'cache_test_results': False, 'remote_executor': '',
                                                'remote_cache': '', 'sandbox_allow_network': False,
                                                'system_home_workspace_rc': False}}
+                if containment:
+                    cache_profile['containment'] = containment
                 if not sdk and not site:
                     cache_profile['execution'].update(controller_thread_profile())
                 if owner_input is not None:
@@ -4504,9 +4525,11 @@ def _main(argv, admission_resources, retirement_resources):
                       '--property=StandardOutput=null', '--property=StandardError=null',
                       '--property=WorkingDirectory=' + str(workload_cwd),
                       '--setenv=OMUX_EXECUTION_GUARD=' + str(run)]
+            if containment:
+                launch += ['--slice=' + HEAVY_SLICE]
             launch += (['--property=TemporaryFileSystem=' + (yoga.mask_setting(Path(pwd.getpwuid(os.getuid()).pw_dir))
                         if yoga else system_masks(profile=mask_profile))] if args.manager == 'system'
-                       else ['--property=InaccessiblePaths=' + ' '.join('-' + path for path in blocked_paths(args.profile))])
+                       else ['--property=InaccessiblePaths=' + ' '.join('-' + path for path in blocked_paths(mask_profile if containment else args.profile))])
             if args.manager == 'system' and args.profile in ('installed-browser', 'site', 'yoga-toolbar','yoga-toolbar-reserved'):
                 launch += ['--property=InaccessiblePaths=-/etc/environment']
             if yoga:
@@ -4555,6 +4578,7 @@ def _main(argv, admission_resources, retirement_resources):
             settings.pop('RuntimeMaxUSec')
             settings.pop('TimeoutStopUSec')
             settings.update(CPUQuota='200%', RuntimeMaxSec='1200', TimeoutStopSec='10')
+            settings.update(containment)
             if home_manager_owned:
                 settings['RemainAfterExit'] = 'yes'
             if reservation_selected:
@@ -4612,6 +4636,8 @@ def _main(argv, admission_resources, retirement_resources):
                                     'User', 'Group', 'PrivateUsers', 'CapabilityBoundingSet',
                                     'AmbientCapabilities', 'StandardInput', 'MainPID',
                                     'TemporaryFileSystem', 'InaccessiblePaths', 'BindReadOnlyPaths', 'BindPaths')}
+            if containment:
+                observed_properties.update({key: actual.get(key) for key in HEAVY_PROPERTIES})
             if reservation_selected or home_manager_owned:
                 observed_properties['RemainAfterExit'] = actual.get('RemainAfterExit')
             if yoga_installed_input is not None:
@@ -4623,8 +4649,7 @@ def _main(argv, admission_resources, retirement_resources):
             if resident_input is not None:
                 observed_properties = resident_settings.projection(observed_properties)
             name = actual.get('ControlGroup', '')
-            if (not name.startswith('/') or '..' in Path(name).parts
-                    or Path(name).name != unit or actual.get('Id') != unit):
+            if not containment_cgroup(name, unit, containment) or actual.get('Id') != unit:
                 raise ValueError('dedicated cgroup path unavailable')
             supervisor = Path('/proc/self/cgroup').read_text().strip().splitlines()
             if any(line == '0::' + name or line.startswith('0::' + name + '/')
@@ -4641,7 +4666,8 @@ def _main(argv, admission_resources, retirement_resources):
                        or (native_fresh is not None and native_fresh.fresh_verified_before_launch is True)
                        or (native_staged is not None and native_staged.staged_verified_before_launch is True)
                        or (native_history is not None and native_history.verified_before_launch is True)
-                       or (native_cli is not None and native_cli.verified_before_launch is True))
+                       or (native_cli is not None and native_cli.verified_before_launch is True),
+                   containment=containment)
             if delivery_http is not None:
                 delivery_http.verify_binding(actual)
             if native_sdk:
@@ -4704,7 +4730,8 @@ def _main(argv, admission_resources, retirement_resources):
                 actual = properties(call([control, manager_flag, 'show', '--all', unit],
                                          operation='unit-readback', phase='qualification'))
                 verify(actual, cgroup, args.manager, isolation, args.profile,
-                    runtime_seconds=delivery_runtime_seconds if yoga_toolbar_reserved else None)
+                    runtime_seconds=delivery_runtime_seconds if yoga_toolbar_reserved else None,
+                    containment=containment)
                 system_identity(actual, int(actual['MainPID']))
                 yoga.verify_masks(actual, Path(pwd.getpwuid(os.getuid()).pw_dir), expected_binds)
                 source_snapshot = yoga.refresh(yoga_admission, Path(pwd.getpwuid(os.getuid()).pw_dir), graph_digest(Path.cwd())[0])
@@ -5536,6 +5563,9 @@ def _main(argv, admission_resources, retirement_resources):
                 receipt['retained_ordinary_native_action_jobs']=toolbar_prepare_action_jobs(
                     args.profile,arguments,source_dirty=args.source_dirty)
             record_resident_lifecycle(receipt,resident_input)
+            if containment:
+                receipt['containment'] = {'name': HEAVY_CONTAINMENT, 'manager': args.manager,
+                    'slice': HEAVY_SLICE, 'io_weight': '50'}
             if dev_stage_proof:
                 receipt['development_stage'] = {'scope':DEV_STAGE_SCOPE,'stage_child':'dev-stage-complete',
                     'original_entry_monotonic_ns':delivery_entry_monotonic_ns,
