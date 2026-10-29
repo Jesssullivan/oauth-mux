@@ -68,6 +68,34 @@ explicit account-A drain. The [controller](../../delivery/resident_codex_live_co
 and [guardian](../../tools/guard_resident_continuity_profile.py) require verified
 resident accounts and independently qualified native and daemon artifacts.
 Declared targets and their source models do not establish installed or live proof.
+The resident receipt remains limited to that operator-drain scenario; it does not
+inherit the installed golden predicates below.
+
+The separate manual `//delivery:installed_codex_live_continuity_test` harness has
+an explicit golden acceptance path. After a nonempty accepted native/tool turn it
+requires safe detach, exact-selector reattach and a second safe detach in the same
+process, then accepted-history cold resume. Two ordinary attached native threads
+must be observed with requests in flight together. On the primary thread, a
+provider-originated pre-acceptance HTTP 401, 403 or 429 must reject the original
+account and complete through at most one different alternate while the secondary
+thread retains its original account and route generation. The primary PID,
+process witness, native owner/thread and history store must remain unchanged;
+the primary route generation must advance. The complete pre-handoff response
+history must be inspectable text/plaintext tool history without encrypted
+content, opaque tool arguments, file IDs, compaction or incremental response
+references.
+
+The golden path then requires one accepted stream to end in a native
+response-stream-disconnected event after a bounded printf tool call and output,
+with the request abandoned and no alternate. A fresh no-tool turn must complete
+without changing that audit record, repeating its request/tool identity or
+repeating its input/output. The receipt therefore covers six submitted turns,
+five accepted completions and two observed tool calls, including the ambiguous
+one. It also requires unchanged approval/configuration authority and no approval
+prompt. A provider rejection or accepted/tool EOF that does not occur naturally
+leaves the run failed or unproven; operator drain, a fixture, an injected audit
+record and a successful-only run cannot substitute. No golden receipt or support
+promotion exists merely because these harness predicates are declared.
 
 Control mutations require a stable opaque `operation_id` and nonnegative
 `expected_revision`. JSON-RPC `id` remains response correlation only. Query

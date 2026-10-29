@@ -571,6 +571,8 @@ def inside(bundle, candidate, receipt, keyring, root, *, live=None, runtime_read
             support.check_empty_domain(cli("state.snapshot"))
         else:
             live.check_domain(cli("state.snapshot"))
+            if getattr(live, "golden", False):
+                live.prove_safe_reattach(cli, codex_home, thread, terminal, endpoint, first, before)
         PHASE = "ordinary-clean-exit"
         terminal.close(require_success=True)
         terminal = None
@@ -596,8 +598,14 @@ def inside(bundle, candidate, receipt, keyring, root, *, live=None, runtime_read
                 "cold native resume changed retained history or configuration")
         if live is not None:
             live.verify_accepted_resume(before, resumed, thread, terminal, second)
-            result, completed = live.prove(cli, codex_home, thread, terminal, endpoint,
-                                           second, resumed, candidate, receipt)
+            if getattr(live, "golden", False):
+                terminal_factory = lambda: TerminalProcess(binary, environment, work,
+                                                           cli_overrides=live.cli_overrides)
+                result, completed = live.prove_golden(cli, codex_home, thread, terminal, endpoint,
+                    second, resumed, candidate, receipt, terminal_factory)
+            else:
+                result, completed = live.prove(cli, codex_home, thread, terminal, endpoint,
+                                               second, resumed, candidate, receipt)
             # Raw encrypted native history retains the existing detach/reentry refusal.
             # Ordinary clean exit is owned cleanup, not a native-removal proof.
             terminal.alive()
