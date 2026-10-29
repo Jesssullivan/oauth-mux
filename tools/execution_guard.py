@@ -55,10 +55,15 @@ def containment_policy(manager, selected):
     return dict(HEAVY_PROPERTIES)
 
 
+def heavy_cgroup(uid):
+    return ('/user.slice/user-' + str(uid) + '.slice/user@' + str(uid) + '.service/'
+            'tinyland.slice/tinyland-heavy.slice')
+
+
 def containment_cgroup(name, unit, policy):
     if not policy:
         return name.startswith('/') and '..' not in Path(name).parts and Path(name).name == unit
-    return name == '/' + HEAVY_SLICE + '/' + unit
+    return name == heavy_cgroup(os.getuid()) + '/' + unit
 
 
 def controller_thread_profile():

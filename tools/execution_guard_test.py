@@ -587,10 +587,17 @@ class GuardTest(unittest.TestCase):
             with self.subTest(manager=manager, selected=selected), self.assertRaises(ValueError):
                 guard.containment_policy(manager, selected)
         unit = 'omux-execution-12345678-1234-4234-8234-123456789abc.service'
-        self.assertTrue(guard.containment_cgroup('/tinyland-heavy.slice/' + unit, unit, policy))
-        for path in ['/system.slice/' + unit, '/tinyland-heavy.slice/other/' + unit,
-                     '/tinyland-heavy.slice.prefix/' + unit]:
-            self.assertFalse(guard.containment_cgroup(path, unit, policy))
+        hierarchy = '/user.slice/user-1000.slice/user@1000.service/tinyland.slice/tinyland-heavy.slice'
+        with patch.object(guard.os, 'getuid', return_value=1000):
+            self.assertEqual(guard.heavy_cgroup(1000), hierarchy)
+            self.assertTrue(guard.containment_cgroup(hierarchy + '/' + unit, unit, policy))
+            for path in ['/tinyland-heavy.slice/' + unit,
+                         '/user.slice/user-1001.slice/user@1001.service/tinyland.slice/tinyland-heavy.slice/' + unit,
+                         '/user.slice/user-1000.slice/user@1000.service/tinyland-heavy.slice/' + unit,
+                         hierarchy + '/other/' + unit,
+                         '/system.slice/' + unit]:
+                with self.subTest(path=path):
+                    self.assertFalse(guard.containment_cgroup(path, unit, policy))
         self.assertTrue(guard.containment_cgroup('/system.slice/' + unit, unit, {}))
         run = Path('/srv/fast-local/jess/state/codex/omux-integrated-execution-20261005') / unit.removesuffix('.service')
         command = guard.bazel_command('/declared/bazel', run, ['test', '//:docs_check'])
