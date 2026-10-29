@@ -283,12 +283,12 @@ native_sdk_carrier_acquisition(
 native_sdk_carrier_selected = use_repo_rule("//tools:codex_native_sdk_carrier_inputs.bzl", "codex_native_sdk_carrier_selected_inputs")
 native_sdk_carrier_selected(
     name = "omux_native_sdk_carrier_inputs",
-    carrier_root = "/home/jess/.local/state/omux-execution-20261005/b8fae9b0-6295-42fb-bbaf-60bd2c682134/output-base/execroot/_main/bazel-out/k8-fastbuild/testlogs/tools/codex_native_sdk_carrier_seal_producer/test.outputs/sdk-private/sdk-carrier",
+    carrier_root = "/home/jess/.local/state/omux-execution-20261005/221deaaa-02fb-482f-a585-f75e24c39821/output-base/execroot/_main/bazel-out/k8-fastbuild/testlogs/tools/codex_native_sdk_carrier_seal_producer/test.outputs/sdk-private/sdk-carrier",
     digests = {
         "manifest.json": "6e9a5bd1915bd592a0454fb5f977b54e1a63c70de532d4869b703aa121e92446",
         "origin-receipt.json": "1aa4c87d689f464e576a5c6a51b4c6350a8f0346f6b94299856d01db5147d4f0",
         "payload.bin": "d196c4b9165dba690fc86c732512ec6dc15e882a409ac3509f4a85c3bd225835",
-        "receipt.json": "df094b39c7e1711f96eefa9742dc9e50c2959afbdd034aed667ddb6807fab523",
+        "receipt.json": "ee33a995806875e369eb94e657d876ae39166edbc9e524115b0d9f2fcc47f9ba",
     },
 )
 native_sdk_carrier_proof = use_repo_rule("//tools:codex_native_sdk_carrier_proof_inputs.bzl", "codex_native_sdk_carrier_proof_inputs")
