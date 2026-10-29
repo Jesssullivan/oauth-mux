@@ -660,6 +660,16 @@ zig_test(
     data = ZIG_RUNTIME_DATA,
 )
 
+zig_test(
+    name = "claude_proxy_test",
+    main = "src/claude_proxy_tests.zig",
+    srcs = ZIG_SOURCES,
+    deps = [":native_api"],
+    linkopts = ZIG_NATIVE_LINKOPTS,
+    data = ZIG_RUNTIME_DATA + ["@omux_nix//:openssl_tool", "@omux_nix//:openssl_tool_tools"],
+    env = {"OMUX_OIDC_OPENSSL": "$(rootpath @omux_nix//:openssl_tool)"},
+)
+
 # The action renderer imports the same maintained catalog as `omux reference`.
 # Keep its exec transition, without recompiling the complete daemon as a tool.
 zig_binary(

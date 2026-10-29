@@ -92,6 +92,17 @@ pub fn defaultStateForInstance(allocator: std.mem.Allocator, env: *const std.pro
     };
 }
 
+pub fn claudePort(state: []const u8) u16 {
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(state, &digest, .{});
+    return 20_000 + @as(u16, @intCast(std.mem.readInt(u16, digest[0..2], .big) % 20_000));
+}
+
+pub fn claudeEndpoint(allocator: std.mem.Allocator, state: []const u8) ![]u8 {
+    try validateAbsolute(state);
+    return std.fmt.allocPrint(allocator, "http://127.0.0.1:{d}", .{claudePort(state)});
+}
+
 pub fn validateAbsolute(path: []const u8) !void {
     if (path.len < 2 or path[0] != '/' or path[path.len - 1] == '/' or std.mem.indexOfScalar(u8, path, 0) != null) return error.UnsafePath;
     var parts = std.mem.splitScalar(u8, path[1..], '/');
@@ -227,7 +238,7 @@ fn acquireLegacyLock(state_fd: c.fd_t) !?c.fd_t {
 }
 
 pub fn readCapability(allocator: std.mem.Allocator, state: []const u8, application: []const u8) ![]u8 {
-    const capability_name: [:0]const u8 = if (std.mem.eql(u8, application, "git")) "git.capability" else if (std.mem.eql(u8, application, "enrollment")) "enrollment.capability" else return error.UnsupportedAdapter;
+    const capability_name: [:0]const u8 = if (std.mem.eql(u8, application, "git")) "git.capability" else if (std.mem.eql(u8, application, "claude")) "claude.capability" else if (std.mem.eql(u8, application, "enrollment")) "enrollment.capability" else return error.UnsupportedAdapter;
     const state_fd = try openPrivateRoot(allocator, state, false);
     defer closeFd(state_fd);
     const dir_fd = c.openat(state_fd, "integrations", .{ .DIRECTORY = true, .NOFOLLOW = true, .CLOEXEC = true });
@@ -258,6 +269,16 @@ pub fn verifySocketPath(allocator: std.mem.Allocator, path: []const u8) !void {
         else => return err,
     };
     if (stat.mode & c.S.IFMT != c.S.IFSOCK or stat.uid != c.getuid() or stat.mode & 0o777 != 0o600) return error.UnsafeSocketPath;
+}
+
+test "Claude loopback endpoint is deterministic and loopback only" {
+    const first = claudePort("/fixture/first");
+    try std.testing.expectEqual(first, claudePort("/fixture/first"));
+    try std.testing.expect(first >= 20_000 and first < 40_000);
+    const endpoint = try claudeEndpoint(std.testing.allocator, "/fixture/first");
+    defer std.testing.allocator.free(endpoint);
+    try std.testing.expect(std.mem.startsWith(u8, endpoint, "http://127.0.0.1:"));
+    try std.testing.expectError(error.UnsafePath, claudeEndpoint(std.testing.allocator, "relative"));
 }
 
 test "private roots reject traversal and symlink components" {

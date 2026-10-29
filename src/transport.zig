@@ -47,6 +47,8 @@ pub const Endpoint = enum {
     openai_jwks,
     fixture_jwks,
     fixture_siwc_catalog,
+    claude_messages,
+    fixture_claude_messages,
 
     pub fn origin(self: Endpoint) []const u8 {
         return switch (self) {
@@ -57,7 +59,8 @@ pub const Endpoint = enum {
             .browser_fixture_identity => "https://fixture.invalid",
             .fixture_tls_identity => "https://localhost",
             .codex_oauth_token, .omux_oss_oauth_token, .openai_jwks => "https://auth.openai.com",
-            .fixture_oauth_token, .fixture_oss_oauth_token, .fixture_jwks, .fixture_siwc_catalog => "http://127.0.0.1",
+            .fixture_oauth_token, .fixture_oss_oauth_token, .fixture_jwks, .fixture_siwc_catalog, .fixture_claude_messages => "http://127.0.0.1",
+            .claude_messages => "https://api.anthropic.com",
         };
     }
 
@@ -72,6 +75,7 @@ pub const Endpoint = enum {
             .codex_oauth_token, .fixture_oauth_token => "/oauth/token",
             .omux_oss_oauth_token, .fixture_oss_oauth_token => "/api/accounts/oauth/token",
             .openai_jwks, .fixture_jwks => "/.well-known/jwks.json",
+            .claude_messages, .fixture_claude_messages => "/v1/messages",
         };
     }
 
@@ -84,14 +88,15 @@ pub const Endpoint = enum {
             .browser_fixture_identity => "fixture.invalid",
             .fixture_tls_identity => "localhost",
             .codex_oauth_token, .omux_oss_oauth_token, .openai_jwks => "auth.openai.com",
-            .fixture_oauth_token, .fixture_oss_oauth_token, .fixture_jwks, .fixture_siwc_catalog => "127.0.0.1",
+            .fixture_oauth_token, .fixture_oss_oauth_token, .fixture_jwks, .fixture_siwc_catalog, .fixture_claude_messages => "127.0.0.1",
+            .claude_messages => "api.anthropic.com",
         };
     }
 
     pub fn provesIdentity(self: Endpoint) bool {
         return switch (self) {
             .github_identity, .codex_identity, .codex_usage, .fixture_identity, .browser_fixture_identity, .fixture_tls_identity => true,
-            .github_capacity, .openai_model_catalog, .codex_oauth_token, .omux_oss_oauth_token, .fixture_oauth_token, .fixture_oss_oauth_token, .openai_jwks, .fixture_jwks, .fixture_siwc_catalog => false,
+            .github_capacity, .openai_model_catalog, .codex_oauth_token, .omux_oss_oauth_token, .fixture_oauth_token, .fixture_oss_oauth_token, .openai_jwks, .fixture_jwks, .fixture_siwc_catalog, .claude_messages, .fixture_claude_messages => false,
         };
     }
 };
@@ -137,7 +142,7 @@ pub const Request = struct {
     pub fn validate(self: Request) !void {
         // Even test roots cannot turn a resource request into a token issuer.
         if (self.endpoint == .codex_oauth_token or self.endpoint == .omux_oss_oauth_token or self.endpoint == .fixture_oauth_token or self.endpoint == .fixture_oss_oauth_token) return error.UndeclaredEndpoint;
-        if (self.endpoint == .openai_jwks or self.endpoint == .fixture_jwks or self.endpoint == .fixture_siwc_catalog) return error.UndeclaredEndpoint;
+        if (self.endpoint == .openai_jwks or self.endpoint == .fixture_jwks or self.endpoint == .fixture_siwc_catalog or self.endpoint == .claude_messages or self.endpoint == .fixture_claude_messages) return error.UndeclaredEndpoint;
         if (!validHandle(self.account_id) or !validHandle(self.grant_id)) return error.InvalidScope;
         if (self.timeout_ms == 0 or self.timeout_ms > Limits.deadline_ms) return error.InvalidDeadline;
         if (self.absolute_deadline) |deadline| _ = try deadline.remaining();
@@ -170,6 +175,33 @@ pub const Request = struct {
         if (self.endpoint == .fixture_identity or self.endpoint == .browser_fixture_identity or self.endpoint == .fixture_tls_identity) {
             if (!fixtures_enabled or self.fixture_port == 0) return error.UndeclaredEndpoint;
         } else if (self.fixture_port != 0) return error.UndeclaredEndpoint;
+    }
+};
+
+/// Dedicated Messages transport. Callers cannot supply a URL, arbitrary headers,
+/// redirect policy, proxy, netrc file, retry count, or connection reuse policy.
+pub const ClaudeRequest = struct {
+    account_id: []const u8,
+    grant_id: []const u8,
+    access_token: []const u8,
+    anthropic_version: []const u8,
+    body: []const u8,
+    timeout_ms: u32 = 120_000,
+    absolute_deadline: ?AbsoluteDeadline = null,
+    max_response_bytes: usize = Limits.response_bytes,
+    fixture_port: u16 = 0,
+
+    pub fn validate(self: ClaudeRequest) !void {
+        if (!validHandle(self.account_id) or !validHandle(self.grant_id)) return error.InvalidScope;
+        if (self.body.len == 0 or self.body.len > 1024 * 1024) return error.RequestTooLarge;
+        if (self.access_token.len == 0 or self.access_token.len > Limits.credential_bytes) return error.InvalidCredential;
+        for (self.access_token) |byte| if (byte < 0x21 or byte > 0x7e) return error.InvalidCredential;
+        if (self.anthropic_version.len == 0 or self.anthropic_version.len > 128) return error.InvalidHeader;
+        for (self.anthropic_version) |byte| if (!std.ascii.isAlphanumeric(byte) and std.mem.indexOfScalar(u8, ".-_", byte) == null) return error.InvalidHeader;
+        if (self.timeout_ms == 0 or self.timeout_ms > Limits.deadline_ms) return error.InvalidDeadline;
+        if (self.absolute_deadline) |deadline| _ = try deadline.remaining();
+        if (self.max_response_bytes == 0 or self.max_response_bytes > Limits.response_bytes) return error.InvalidLimit;
+        if (self.fixture_port != 0 and !fixtures_enabled) return error.UndeclaredEndpoint;
     }
 };
 
@@ -676,6 +708,21 @@ pub const Completion = struct {
     }
 };
 
+pub const ClaudeCompletion = struct {
+    id: u64,
+    owner: ?*Client = null,
+    result: union(enum) { response: Response, failure: Failure },
+
+    pub fn deinit(self: *ClaudeCompletion, allocator: std.mem.Allocator) void {
+        switch (self.result) {
+            .response => |*response| response.deinit(allocator),
+            .failure => {},
+        }
+        if (self.owner) |owner| owner.releaseClaudeCompletion(self.id);
+        self.* = undefined;
+    }
+};
+
 /// Value-owned chunks avoid allocator traffic and cap total buffered stream
 /// data. Consumers must drain chunks before disposing their request's result.
 pub const Chunk = struct {
@@ -727,9 +774,34 @@ const OwnedRequest = struct {
     jwks: bool = false,
     jwks_fence: ?*oauth_authority.DispatchFence = null,
     jwks_capture: ?JwksCapture = null,
+    claude_version: ?[]u8 = null,
 
     fn init(allocator: std.mem.Allocator, value: Request) !OwnedRequest {
         try value.validate();
+        return initOwned(allocator, value);
+    }
+
+    fn initClaude(allocator: std.mem.Allocator, value: ClaudeRequest) !OwnedRequest {
+        try value.validate();
+        var owned = try initOwned(allocator, .{
+            .endpoint = if (value.fixture_port == 0) .claude_messages else .fixture_claude_messages,
+            .account_id = value.account_id,
+            .grant_id = value.grant_id,
+            .access_token = value.access_token,
+            .method = .post,
+            .body = value.body,
+            .timeout_ms = value.timeout_ms,
+            .absolute_deadline = value.absolute_deadline,
+            .max_response_bytes = value.max_response_bytes,
+            .streaming = true,
+            .fixture_port = value.fixture_port,
+        });
+        errdefer owned.deinit(allocator);
+        owned.claude_version = try allocator.dupe(u8, value.anthropic_version);
+        return owned;
+    }
+
+    fn initOwned(allocator: std.mem.Allocator, value: Request) !OwnedRequest {
         var request = value;
         request.account_id = try allocator.dupe(u8, value.account_id);
         errdefer allocator.free(request.account_id);
@@ -843,6 +915,7 @@ const OwnedRequest = struct {
             allocator.free(value);
         }
         if (self.request.browser_authorization) |*auth| destroyBrowserAuthorization(allocator, auth);
+        if (self.claude_version) |value| allocator.free(value);
     }
 };
 
@@ -855,6 +928,7 @@ const Transfer = struct {
     headers: ?*c.struct_curl_slist = null,
     url: ?[:0]u8 = null,
     authorization: ?[:0]u8 = null,
+    claude_version: ?[:0]u8 = null,
     account_hint: ?[:0]u8 = null,
     cookie: ?[:0]u8 = null,
     body: std.ArrayList(u8) = .empty,
@@ -882,6 +956,7 @@ const Transfer = struct {
             std.crypto.secureZero(u8, auth);
             allocator.free(auth);
         }
+        if (self.claude_version) |value| allocator.free(value);
         if (self.account_hint) |hint| {
             std.crypto.secureZero(u8, hint);
             allocator.free(hint);
@@ -913,7 +988,9 @@ pub const Client = struct {
     oauth_results: Ring(OAuthCompletion, Limits.outstanding) = .{},
     jwks_results: Ring(JwksCompletion, Limits.outstanding) = .{},
     catalog_results: Ring(CatalogCompletion, Limits.outstanding) = .{},
+    claude_results: Ring(ClaudeCompletion, Limits.outstanding) = .{},
     chunks: Ring(Chunk, Limits.chunks) = .{},
+    claude_chunks: Ring(Chunk, Limits.chunks) = .{},
     active: [Limits.concurrent]?*Transfer = @splat(null),
 
     /// curl global initialization is process-owned: no client calls global
@@ -979,7 +1056,15 @@ pub const Client = struct {
             var completion = item;
             completion.deinit(self.allocator);
         }
+        while (self.pollClaude()) |item| {
+            var completion = item;
+            completion.deinit(self.allocator);
+        }
         while (self.pollChunk()) |item| {
+            var chunk = item;
+            chunk.clear();
+        }
+        while (self.pollClaudeChunk()) |item| {
             var chunk = item;
             chunk.clear();
         }
@@ -1026,6 +1111,41 @@ pub const Client = struct {
         // Allocation follows reservation: concurrent rejected submits cannot
         // allocate outside the outstanding request budget. Original absolute
         // expiry after that work refuses before any transfer is enqueued.
+        if (request.absolute_deadline) |deadline| _ = try deadline.remaining();
+        transfer.* = .{ .owner = self, .id = id, .request = owned, .deadline = admitted_at + request.timeout_ms };
+        std.debug.assert(self.starts.push(transfer));
+        self.wakeup();
+        return id;
+    }
+
+    pub fn startClaude(self: *Client, request: ClaudeRequest) !u64 {
+        try request.validate();
+        self.lock();
+        if (self.stopping) {
+            self.unlock();
+            return error.Stopping;
+        }
+        if (self.outstanding == Limits.outstanding) {
+            self.unlock();
+            return error.Backpressure;
+        }
+        if (self.next_id == std.math.maxInt(u64)) {
+            self.unlock();
+            return error.IdExhausted;
+        }
+        const id = self.next_id;
+        self.next_id += 1;
+        self.outstanding += 1;
+        self.unlock();
+        const admitted_at = monotonicMilliseconds();
+        errdefer self.releaseReservation();
+        var owned = try OwnedRequest.initClaude(self.allocator, request);
+        errdefer owned.deinit(self.allocator);
+        const transfer = try self.allocator.create(Transfer);
+        errdefer self.allocator.destroy(transfer);
+        self.lock();
+        defer self.unlock();
+        if (self.stopping) return error.Stopping;
         if (request.absolute_deadline) |deadline| _ = try deadline.remaining();
         transfer.* = .{ .owner = self, .id = id, .request = owned, .deadline = admitted_at + request.timeout_ms };
         std.debug.assert(self.starts.push(transfer));
@@ -1256,8 +1376,24 @@ pub const Client = struct {
         self.unlock();
     }
 
+    pub fn discardClaudeChunks(self: *Client, id: u64) void {
+        self.lock();
+        const count = self.claude_chunks.count;
+        for (0..count) |_| {
+            var item = self.claude_chunks.pop().?;
+            if (item.id == id) item.clear() else std.debug.assert(self.claude_chunks.push(item));
+        }
+        if (!self.stopping) self.wakeup();
+        self.unlock();
+    }
+
     fn releaseCompletion(self: *Client, id: u64) void {
         self.discardChunks(id);
+        self.releaseReservation();
+    }
+
+    fn releaseClaudeCompletion(self: *Client, id: u64) void {
+        self.discardClaudeChunks(id);
         self.releaseReservation();
     }
 
@@ -1289,9 +1425,23 @@ pub const Client = struct {
         return self.jwks_results.pop();
     }
 
+    pub fn pollClaude(self: *Client) ?ClaudeCompletion {
+        self.lock();
+        defer self.unlock();
+        return self.claude_results.pop();
+    }
+
     pub fn pollChunk(self: *Client) ?Chunk {
         self.lock();
         const result = self.chunks.pop();
+        if (result != null and !self.stopping) self.wakeup();
+        self.unlock();
+        return result;
+    }
+
+    pub fn pollClaudeChunk(self: *Client) ?Chunk {
+        self.lock();
+        const result = self.claude_chunks.pop();
         if (result != null and !self.stopping) self.wakeup();
         self.unlock();
         return result;
@@ -1376,7 +1526,7 @@ pub const Client = struct {
                         self.complete(transfer, .canceled);
                     } else if (transfer.paused) {
                         self.lock();
-                        const can_resume = self.chunks.count < Limits.chunks;
+                        const can_resume = if (transfer.request.claude_version != null) self.claude_chunks.count < Limits.chunks else self.chunks.count < Limits.chunks;
                         self.unlock();
                         if (can_resume) {
                             transfer.paused = false;
@@ -1471,12 +1621,12 @@ pub const Client = struct {
         transfer.easy = easy;
         transfer.url = if (request.endpoint == .browser_fixture_identity)
             try self.allocator.printSentinel("http://127.0.0.1:{d}{s}", .{ request.fixture_port, request.endpoint.path() }, 0)
-        else if (request.endpoint == .fixture_identity or request.endpoint == .fixture_tls_identity or request.endpoint == .fixture_oauth_token or request.endpoint == .fixture_oss_oauth_token or request.endpoint == .fixture_jwks or request.endpoint == .fixture_siwc_catalog)
+        else if (request.endpoint == .fixture_identity or request.endpoint == .fixture_tls_identity or request.endpoint == .fixture_oauth_token or request.endpoint == .fixture_oss_oauth_token or request.endpoint == .fixture_jwks or request.endpoint == .fixture_siwc_catalog or request.endpoint == .fixture_claude_messages)
             try self.allocator.printSentinel("{s}:{d}{s}", .{ request.endpoint.origin(), request.fixture_port, request.endpoint.path() }, 0)
         else
             try self.allocator.printSentinel("{s}{s}", .{ request.endpoint.origin(), request.endpoint.path() }, 0);
         try setPointer(easy, c.CURLOPT_URL, transfer.url.?.ptr);
-        const protocols: [*:0]const u8 = if (request.endpoint == .fixture_identity or request.endpoint == .browser_fixture_identity or request.endpoint == .fixture_oauth_token or request.endpoint == .fixture_oss_oauth_token or request.endpoint == .fixture_jwks or request.endpoint == .fixture_siwc_catalog) "http" else "https";
+        const protocols: [*:0]const u8 = if (request.endpoint == .fixture_identity or request.endpoint == .browser_fixture_identity or request.endpoint == .fixture_oauth_token or request.endpoint == .fixture_oss_oauth_token or request.endpoint == .fixture_jwks or request.endpoint == .fixture_siwc_catalog or request.endpoint == .fixture_claude_messages) "http" else "https";
         try setPointer(easy, c.CURLOPT_PROTOCOLS_STR, protocols);
         try setPointer(easy, c.CURLOPT_REDIR_PROTOCOLS_STR, "https");
         try setLong(easy, c.CURLOPT_FOLLOWLOCATION, 0);
@@ -1508,7 +1658,11 @@ pub const Client = struct {
         try setLong(easy, c.CURLOPT_TIMEOUT_MS, @intCast(remaining));
         try setPointer(easy, c.CURLOPT_WRITEDATA, transfer);
         if (c.curl_easy_setopt(easy, c.CURLOPT_WRITEFUNCTION, @as(*const fn ([*c]u8, usize, usize, ?*anyopaque) callconv(.c) usize, writeCallback)) != c.CURLE_OK) return error.CurlOption;
-        try appendHeader(transfer, "Accept: application/json");
+        try appendHeader(transfer, if (transfer.request.claude_version != null) "Accept: application/json, text/event-stream" else "Accept: application/json");
+        if (transfer.request.claude_version) |version| {
+            transfer.claude_version = try self.allocator.printSentinel("anthropic-version: {s}", .{version}, 0);
+            try appendHeader(transfer, transfer.claude_version.?.ptr);
+        }
         if (request.endpoint == .github_identity or request.endpoint == .github_capacity) try appendHeader(transfer, "X-GitHub-Api-Version: 2022-11-28");
         if (request.access_token) |token| {
             transfer.authorization = try self.allocator.printSentinel("Authorization: Bearer {s}", .{token}, 0);
@@ -1525,11 +1679,15 @@ pub const Client = struct {
             try setPointer(easy, c.CURLOPT_COOKIE, transfer.cookie.?.ptr);
         }
         if (request.method == .post) {
-            const material = transfer.request.oauth orelse return error.UndeclaredMethod;
-            try appendHeader(transfer, switch (material.encoding) {
-                .form => "Content-Type: application/x-www-form-urlencoded",
-                .json => "Content-Type: application/json",
-            });
+            if (transfer.request.claude_version != null) {
+                try appendHeader(transfer, "Content-Type: application/json");
+            } else {
+                const material = transfer.request.oauth orelse return error.UndeclaredMethod;
+                try appendHeader(transfer, switch (material.encoding) {
+                    .form => "Content-Type: application/x-www-form-urlencoded",
+                    .json => "Content-Type: application/json",
+                });
+            }
             try setLong(easy, c.CURLOPT_POST, 1);
             try setLong(easy, c.CURLOPT_POSTFIELDSIZE, @intCast(request.body.len));
             try setPointer(easy, c.CURLOPT_POSTFIELDS, request.body.ptr);
@@ -1573,9 +1731,16 @@ pub const Client = struct {
             .failure => {
                 if (transfer.request.oauth) |*material| _ = material.fence.invalidate();
                 if (transfer.request.jwks_fence) |fence| _ = fence.invalidate();
-                self.discardChunks(transfer.id);
+                if (transfer.request.claude_version != null) self.discardClaudeChunks(transfer.id) else self.discardChunks(transfer.id);
             },
             .response => {},
+        }
+        var claude_result: ?ClaudeCompletion = null;
+        if (transfer.request.claude_version != null) {
+            claude_result = .{ .id = result.id, .owner = self, .result = switch (result.result) {
+                .failure => |reason| .{ .failure = reason },
+                .response => |response| .{ .response = response },
+            } };
         }
         var token_result: ?OAuthCompletion = null;
         if (transfer.request.oauth != null) {
@@ -1629,7 +1794,9 @@ pub const Client = struct {
         }
         transfer.deinit();
         self.lock();
-        if (catalog_result) |models| {
+        if (claude_result) |claude| {
+            std.debug.assert(self.claude_results.push(claude));
+        } else if (catalog_result) |models| {
             std.debug.assert(self.catalog_results.push(models));
         } else if (key_result) |keys| {
             std.debug.assert(self.jwks_results.push(keys));
@@ -1833,13 +2000,14 @@ fn writeCallback(data: [*c]u8, size: usize, count: usize, context: ?*anyopaque) 
         }
         transfer.owner.lock();
         defer transfer.owner.unlock();
-        if (transfer.owner.chunks.count == Limits.chunks) {
+        const chunks = if (transfer.request.claude_version != null) &transfer.owner.claude_chunks else &transfer.owner.chunks;
+        if (chunks.count == Limits.chunks) {
             transfer.paused = true;
             return c.CURL_WRITEFUNC_PAUSE;
         }
         var chunk: Chunk = .{ .id = transfer.id, .bytes = @splat(0), .len = length };
         @memcpy(chunk.bytes[0..length], bytes);
-        std.debug.assert(transfer.owner.chunks.push(chunk));
+        std.debug.assert(chunks.push(chunk));
     } else {
         transfer.body.appendSlice(transfer.owner.allocator, bytes) catch {
             transfer.failure = .allocation;
@@ -1865,6 +2033,28 @@ test "fixed endpoints distinguish identity from catalog and reject production fi
     malformed = request;
     malformed.max_response_bytes = Limits.response_bytes + 1;
     try std.testing.expectError(error.InvalidLimit, malformed.validate());
+}
+
+test "Claude Messages request is fixed origin bounded and unavailable to generic resource dispatch" {
+    try std.testing.expectEqualStrings("https://api.anthropic.com", Endpoint.claude_messages.origin());
+    try std.testing.expectEqualStrings("/v1/messages", Endpoint.claude_messages.path());
+    try std.testing.expect(!Endpoint.claude_messages.provesIdentity());
+    const request: ClaudeRequest = .{
+        .account_id = "synthetic-account",
+        .grant_id = "synthetic-grant",
+        .access_token = "synthetic-access",
+        .anthropic_version = "2023-06-01",
+        .body = "{\"model\":\"fixture\",\"max_tokens\":1}",
+    };
+    try request.validate();
+    var malformed = request;
+    malformed.anthropic_version = "2023-06-01\r\nAuthorization: ambient";
+    try std.testing.expectError(error.InvalidHeader, malformed.validate());
+    malformed = request;
+    malformed.access_token = "contains\nnewline";
+    try std.testing.expectError(error.InvalidCredential, malformed.validate());
+    const generic: Request = .{ .endpoint = .claude_messages, .account_id = "synthetic-account", .grant_id = "synthetic-grant" };
+    try std.testing.expectError(error.UndeclaredEndpoint, generic.validate());
 }
 
 test "bounded queues retain FIFO and reject additional entries" {

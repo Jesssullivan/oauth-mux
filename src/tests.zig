@@ -5,6 +5,8 @@ comptime {
     _ = @import("storage.zig");
     _ = @import("vault.zig");
     _ = @import("transport.zig");
+    _ = @import("claude_proxy.zig");
+    _ = @import("claude_proxy_tests.zig");
     _ = @import("browser_bridge.zig");
     _ = @import("browser_grant.zig");
     _ = @import("control.zig");

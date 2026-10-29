@@ -7,6 +7,7 @@ const paths = @import("paths.zig");
 const native_peer = @import("platform/peer.zig");
 const metadata = @import("platform/file_metadata.zig");
 const engine_module = @import("engine.zig");
+const claude_proxy = @import("claude_proxy.zig");
 const Engine = engine_module.Engine;
 pub const Channel = engine_module.Channel;
 
@@ -505,7 +506,24 @@ pub fn stopForTest() !void {
     stopping.store(true, .release);
 }
 
+fn startClaudeProxy(io: std.Io, allocator: std.mem.Allocator, locations: paths.Locations, engine: *Engine) !?*claude_proxy.Server {
+    const capability = paths.readCapability(allocator, locations.state, "claude") catch |err| switch (err) {
+        error.AdapterNotInstalled => return null,
+        else => return err,
+    };
+    defer {
+        std.crypto.secureZero(u8, capability);
+        allocator.free(capability);
+    }
+    if (capability.len != 64) return error.InvalidAdapterCapability;
+    var retained: [64]u8 = undefined;
+    @memcpy(&retained, capability);
+    return try claude_proxy.start(io, allocator, engine, retained, paths.claudePort(locations.state));
+}
+
 fn serve(io: std.Io, allocator: std.mem.Allocator, locations: paths.Locations, custody: paths.Custody, engine: *Engine) !void {
+    const claude_server = try startClaudeProxy(io, allocator, locations, engine);
+    defer if (claude_server) |server| server.deinit();
     const socket_names = [_][:0]const u8{ "control.sock", "browser.sock", "adapter.sock" };
     const socket_paths = [_][]const u8{ locations.control, locations.browser, locations.adapter };
     const channels = [_]Channel{ .control, .browser, .adapter };

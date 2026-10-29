@@ -39,10 +39,10 @@ pub const adapters = [_]Adapter{
         .{ .name = "scoped_materialization", .mechanism = .implemented, .evidence = .synthetic_only, .limitation = "Local Bazel host/path/user isolation fixtures pass; live remote-account permissions are still unproven." },
         .{ .name = "in_request_recovery", .mechanism = .declared, .evidence = .unobserved, .limitation = "A helper invocation is the safe boundary; no upload or accepted HTTP request is replayed." },
     } },
-    .{ .id = "claude", .display_name = "Claude Code", .summary = "Claude reversible configuration foundation; no live request-proxy proof.", .ordinary_launch = .{ .mechanism = .implemented, .evidence = .unobserved }, .stock_application_support = false, .live_continuity = .unobserved, .native_reference = "https://code.claude.com/docs/en/settings", .capabilities = &.{
-        .{ .name = "persistent_endpoint_configuration", .mechanism = .implemented, .evidence = .unobserved, .limitation = "Reversible settings edits are implemented; an authenticated managed request proxy is required before activation." },
-        .{ .name = "managed_request_handoff", .mechanism = .declared, .evidence = .unobserved, .limitation = "No live proxy/refresh-ownership proof; configuration support alone is not seamless continuity." },
-        .{ .name = "existing_process_attachment", .mechanism = .declared, .evidence = .unobserved, .limitation = "Existing processes do not reload startup environment routing; requires a native hook." },
+    .{ .id = "claude", .display_name = "Claude Code", .summary = "Claude reversible configuration and synthetic-only loopback foundation; no live request-proxy or continuity proof.", .ordinary_launch = .{ .mechanism = .implemented, .evidence = .unobserved }, .stock_application_support = false, .live_continuity = .unobserved, .native_reference = "https://code.claude.com/docs/en/settings", .capabilities = &.{
+        .{ .name = "persistent_endpoint_configuration", .mechanism = .implemented, .evidence = .synthetic_only, .limitation = "Reversible settings fixtures cover separate loopback base URL and credential fields; activation remains gated and no native credential writer changes." },
+        .{ .name = "managed_request_handoff", .mechanism = .implemented, .evidence = .synthetic_only, .limitation = "Bounded authenticated loopback and fake-upstream request fences only; engine credential filtering, streaming latency, client retry deduplication, OAuth subscription grants and live continuity remain unproven or gated." },
+        .{ .name = "existing_process_attachment", .mechanism = .declared, .evidence = .unobserved, .limitation = "Existing processes do not reload startup environment routing; requires a native hook and remains unsupported." },
     } },
 };
 

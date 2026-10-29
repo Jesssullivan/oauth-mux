@@ -7,6 +7,7 @@ const paths = @import("../paths.zig");
 const envelope = @import("../envelope.zig");
 const git = @import("git.zig");
 const codex = @import("codex.zig");
+const claude = @import("claude.zig");
 const native_probe = @import("native_probe.zig");
 const inventory = @import("native_inventory.zig");
 const metadata = @import("../platform/file_metadata.zig");
@@ -22,7 +23,7 @@ const magic = "OMUXI001";
 const header_size = magic.len + Aead.nonce_length + Aead.tag_length;
 const record_header = 4 + 3 * 4 + 64 + 32 + 5 * 4;
 
-pub const Adapter = enum { git, codex };
+pub const Adapter = enum { git, codex, claude };
 // R-N13: this is an internal actor-derived permit, never an RPC assertion.
 // The actor verifies the sealed owner ledger and every request/lease fence.
 pub const NativeCustodyState = enum { install_ready, retain_ready, removal_pending, removal_ready };
@@ -66,6 +67,8 @@ pub const Options = struct {
     omux_version: []const u8,
     key: envelope.Key,
     native_custody: ?NativeCustody = null,
+    claude_endpoint: ?[]const u8 = null,
+    claude_activation: claude.Activation = .{},
     /// The engine supplies its already reply-reserved operation deadline.
     deadline: ?std.Io.Clock.Timestamp = null,
 };
@@ -701,6 +704,7 @@ fn chooseConfigWithBudget(allocator: std.mem.Allocator, options: Options, budget
             }
             return std.fmt.allocPrint(allocator, "{s}/.codex/config.toml", .{options.home});
         },
+        .claude => std.fmt.allocPrint(allocator, "{s}/.claude/settings.json", .{options.home}),
         .git => {
             const conventional = try std.fmt.allocPrint(allocator, "{s}/.gitconfig", .{options.home});
             errdefer allocator.free(conventional);
@@ -1155,6 +1159,7 @@ fn verifyInstalled(allocator: std.mem.Allocator, options: Options, record: Recor
     const removed = switch (options.adapter) {
         .git => try git.removeConfig(allocator, current.bytes, record.installed, record.original),
         .codex => try codex.removeConfig(allocator, current.bytes, record.installed, record.original),
+        .claude => try claude.removeConfig(allocator, current.bytes, record.installed, record.original),
     };
     defer {
         std.crypto.secureZero(u8, removed);
@@ -1298,6 +1303,14 @@ pub fn preflightResult(io: std.Io, allocator: std.mem.Allocator, options: Option
     try checkCompletion(allocator, options.adapter, operation, config_path);
 }
 
+fn installClaude(allocator: std.mem.Allocator, original: []const u8, options: Options) ![]u8 {
+    const endpoint = if (options.claude_endpoint) |value| try allocator.dupe(u8, value) else try paths.claudeEndpoint(allocator, options.state_dir);
+    defer allocator.free(endpoint);
+    const edit = try claude.installLoopback(allocator, original, endpoint, &options.capability, options.claude_activation);
+    edit.backup.deinit(allocator);
+    return edit.content;
+}
+
 pub fn install(io: std.Io, allocator: std.mem.Allocator, requested_options: Options) !Outcome {
     const budget = Budget.from(io, requested_options);
     try budget.check();
@@ -1349,6 +1362,7 @@ pub fn install(io: std.Io, allocator: std.mem.Allocator, requested_options: Opti
     const installed = switch (options.adapter) {
         .git => try git.installConfig(allocator, before.bytes, "omux"),
         .codex => try codex.installConfig(allocator, before.bytes, .{ .broker_socket = options.broker_socket, .capability_path = capability_path }),
+        .claude => try installClaude(allocator, before.bytes, options),
     };
     defer {
         std.crypto.secureZero(u8, installed);
@@ -1401,6 +1415,7 @@ pub fn remove(io: std.Io, allocator: std.mem.Allocator, options: Options) !Outco
     const restored = switch (options.adapter) {
         .git => try git.removeConfig(allocator, before.bytes, loaded.record.installed, loaded.record.original),
         .codex => try codex.removeConfig(allocator, before.bytes, loaded.record.installed, loaded.record.original),
+        .claude => try claude.removeConfig(allocator, before.bytes, loaded.record.installed, loaded.record.original),
     };
     defer {
         std.crypto.secureZero(u8, restored);
@@ -1447,6 +1462,7 @@ pub const LegacyCustodyForTest = if (builtin.is_test) struct {
         const installed = switch (options.adapter) {
             .git => try git.installConfig(allocator, before.bytes, "omux"),
             .codex => try codex.installConfig(allocator, before.bytes, .{ .broker_socket = options.broker_socket, .capability_path = capability_path }),
+            .claude => try installClaude(allocator, before.bytes, options),
         };
         defer {
             std.crypto.secureZero(u8, installed);
@@ -1472,6 +1488,7 @@ pub const LegacyCustodyForTest = if (builtin.is_test) struct {
         const restored = switch (options.adapter) {
             .git => try git.removeConfig(allocator, before.bytes, loaded.record.installed, loaded.record.original),
             .codex => try codex.removeConfig(allocator, before.bytes, loaded.record.installed, loaded.record.original),
+            .claude => try claude.removeConfig(allocator, before.bytes, loaded.record.installed, loaded.record.original),
         };
         defer {
             std.crypto.secureZero(u8, restored);
