@@ -96,7 +96,10 @@ def retained_sdk_tree_targets(carrier_sources, source_sources, guard_sources):
         target_compatible_with = ["@platforms//os:linux", "@platforms//cpu:x86_64"])
     python_test(name = "guard_native_sdk_tree_reserved_test", main = "guard_native_sdk_tree_reserved_test.py",
         srcs = depset(guard_sources + ["guard_cache.py", "guard_native_sdk_tree_reserved.py", "guard_native_sdk_tree_reserved_test.py",
-            "guard_yoga_delivery_profile.py", "yoga_executable_qualification.py"]).to_list(),
+            "guard_yoga_delivery_profile.py", "yoga_executable_qualification.py", "execution_guard.py", "system_mask_policy.py", "guard_test_evidence.py",
+            "guard_dependency_profile.py", "guard_site_profile.py", "site_coordinator_closure_qualification.py",
+            "site_coordinator_qualification.py", "site_coordinator_selection.py", "cached_nix_inventory.py", "verify_cached_nars.py",
+            "//delivery:portable.py"]).to_list(),
         data = model_data, tags = ["manual", "no-remote", "no-cache"])
     source_data = catalog_content_controls() + [
         "@omux_native_n10_content_inputs//:inputs", "@omux_protocol_history_query_tools//:inputs",

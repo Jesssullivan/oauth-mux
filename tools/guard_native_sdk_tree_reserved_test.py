@@ -75,7 +75,7 @@ class LeaseBoundaries(unittest.TestCase):
     def test_cache_lineage_is_fresh_without_changing_receipt_family(self):
         selected = tree.policy({'execution': {}})
         self.assertEqual(tree.FAMILY, 'fixed-retained-sdk-tree-dependency-state-v1')
-        self.assertEqual(tree.CACHE_FAMILY, 'fixed-retained-sdk-tree-dependency-state-v5')
+        self.assertEqual(tree.CACHE_FAMILY, 'fixed-retained-sdk-tree-dependency-state-v6')
         self.assertEqual(selected['artifact_family'], tree.CACHE_FAMILY)
         self.assertNotEqual(selected['artifact_family'], tree.FAMILY)
         self.assertEqual(selected['execution']['source_convenience_symlinks'], 'ignore')
@@ -774,6 +774,52 @@ class LeaseBoundaries(unittest.TestCase):
         writer = os.open(run,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW|os.O_CLOEXEC)
         try: yield run,row,writer
         finally: os.close(writer)
+
+    def test_actual_ancestor_capture_joins_refused_receipt_and_retirement(self):
+        import execution_guard
+        with self.fixture() as (state,checkout,lease):
+            lease.__enter__()
+            source=lease.output_base/'execroot/_main/bazel-out/k8-fastbuild/bin'/tree.LAYOUT
+            source.mkdir(parents=True,mode=0o700)
+            fields={'device':1,'inode':2,'uid':3,'gid':4,'mode':5,'nlink':6,'size':7,
+                'mtime_ns':8,'ctime_ns':9}
+            mount={'mount_id':10,'filesystem':11,'flags':12,'readonly':True}
+            record={'schema_version':1,'kind':'omux-public-sdk-ancestor-refusal-v1',
+                'category':'current-ancestor-witness','role':'Directory','path':'external/input','component':'store',
+                'expected':dict(fields),'expected_mount':dict(mount),'current':dict(fields),
+                'current_mount':dict(mount),'held':dict(fields),'held_mount':dict(mount),
+                'named_before':dict(fields),'named_after':None}
+            raw=(json.dumps(record,sort_keys=True,separators=(',',':'))+'\n').encode()
+            path=source/'ancestor-refusal.json';path.write_bytes(raw);path.chmod(0o600)
+            with self.refused_candidate(state,lease) as (run,row,writer):
+                lease.prepare_capture()
+                self.assertEqual(tree.capture_ancestor_refusal(lease,run),record)
+                self.assertEqual((run/'ancestor-refusal.json').read_bytes(),raw)
+                row.update(descendants_empty=True,controller_failure=None,
+                    original_cgroup_identity={'device':1,'inode':2},
+                    cleanup={'ownership':'verified','state':'empty','stop':'succeeded','readback_attempts':2},
+                    native_sdk_tree_ancestor_refusal=record)
+                evidence={'schema':1,'bazel_exit':1,'epoch_start_ns':1,'targets':row['targets'],
+                    'results':[{'target':row['targets'][0],'state':'missing-test-directory','files':[]}]}
+                evidence_raw=(json.dumps(evidence,sort_keys=True)+'\n').encode()
+                (run/'test-evidence.json').write_bytes(evidence_raw);(run/'test-evidence.json').chmod(0o600)
+                row['test_evidence']={'state':'preserved','manifest':'test-evidence.json',
+                    'sha256':hashlib.sha256(evidence_raw).hexdigest()}
+                result=tree.publish_refused_terminal(lease,run,row,writer_directory=writer)
+                self.assertEqual(result,125)
+                observed=json.loads((run/'receipt.json').read_bytes())
+                self.assertEqual(observed['native_sdk_tree_ancestor_refusal'],record)
+                self.assertEqual(observed['native_sdk_tree_terminal_publication']['state'],'failed-observation-only')
+                retirement=execution_guard.RunRetirement(state,run)
+                try:
+                    report=retirement.retire(terminal_published=True,
+                        original_entry_ns=lease.entry,original_deadline_ns=lease.deadline)
+                finally:retirement.close()
+                self.assertEqual(report['state'],'complete')
+                self.assertEqual(report['receipt_sha256'],hashlib.sha256((run/'receipt.json').read_bytes()).hexdigest())
+                self.assertEqual(report['children']['output-base'],'excluded-shared-or-external-output-base')
+                self.assertEqual(report['retention_reason'],'no-successful-current-output-contract')
+                self.assertFalse((run/'sdk-tree-qualified.json').exists())
 
     def test_actual_unqualified_failed_build_publishes_failure_without_confirmation_or_cache_adoption(self):
         with self.fixture() as (state,checkout,lease):

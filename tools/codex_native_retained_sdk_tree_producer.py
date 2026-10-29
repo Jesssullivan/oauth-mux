@@ -427,11 +427,11 @@ def _relocate_owned_tree(stage, parent, tree_fd, expected, clock):
         raise
 
 
-def _emit_ancestor_refusal(error, epoch):
+def _emit_ancestor_refusal(error, parent):
     record = public.ancestor_refusal(error)
     if record is None:
         return
-    root = _execution_path(epoch)
+    root = _execution_path(os.fspath(parent))
     parent = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
     try:
         info = os.fstat(parent)
@@ -501,7 +501,7 @@ def materialize(args):
         recipe_raw, input_witnesses = _recipe(descriptor, creator)
         sdk_domain.bind_output(parent_path)
         parent = public.WriterDirectory(parent_path, sdk_domain)
-        for name in ("tree", "inventory.json", "receipt.json", "recipe.json", ".sdk-tree-creation-private"):
+        for name in ("tree", "inventory.json", "receipt.json", "recipe.json", "ancestor-refusal.json", ".sdk-tree-creation-private"):
             if name == "tree":
                 try: _empty_tree_output(parent, clock)
                 except FileNotFoundError: pass
@@ -600,7 +600,7 @@ def materialize(args):
         creator.check(); carrier.check(); published.check(); parent.check(); domain.check(); clock.tick()
     except BaseException as error:
         try:
-            _emit_ancestor_refusal(error, context["EPOCH"])
+            _emit_ancestor_refusal(error, parent_path)
         except BaseException as emission:
             raise error from emission
         try:

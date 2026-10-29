@@ -29,7 +29,7 @@ COHORTS = {PRODUCER: ['test', TARGET], SOURCE_PROFILE: ['test',
 FAMILY = 'fixed-retained-sdk-tree-dependency-state-v1'
 # A fresh dependency lineage leaves earlier unclean failure states untouched.
 # Receipt/evidence grammar stays FAMILY; no prior bytes become SDK authority.
-CACHE_FAMILY = 'fixed-retained-sdk-tree-dependency-state-v5'
+CACHE_FAMILY = 'fixed-retained-sdk-tree-dependency-state-v6'
 LAYOUT = 'tools/codex_native_retained_sdk_tree_materialized/sdk-tree-public'
 MEMORY, TASKS, CPU = kernel.MEMORY, kernel.TASKS, kernel.CPU
 Witness, WorkloadWitness = kernel.Witness, kernel.WorkloadWitness
@@ -244,6 +244,63 @@ def ancestor_refusal(run):
         and all(record[name] is None or type(record[name]) is dict and set(record[name]) == stat_fields
             and all(type(value) is int for value in record[name].values())
             for name in ('named_before','named_after')))
+    return record
+
+
+def capture_ancestor_refusal(lease,epoch):
+    require(type(lease) is SDKTreeDependencyLease and lease.profile == PRODUCER
+        and lease.capture_ready and epoch == lease.state_root/lease.run_id)
+    lease.fence()
+    root=lease.output_base/'execroot/_main/bazel-out'
+    require(root.resolve(strict=True) == root)
+    configurations=list(root.iterdir())
+    require(len(configurations) <= 64)
+    candidates=[]
+    for configuration in configurations:
+        lease.fence()
+        if re.fullmatch(r'[A-Za-z0-9_.-]{1,128}',configuration.name) is None:continue
+        candidate=configuration/'bin'/LAYOUT
+        try:info=os.stat(candidate,follow_symlinks=False)
+        except FileNotFoundError:continue
+        require(stat.S_ISDIR(info.st_mode) and candidate.resolve(strict=True) == candidate)
+        candidates.append(candidate)
+    require(len(candidates) == 1)
+    source=candidates[0]
+    record=ancestor_refusal(source)
+    if record is None:return None
+    raw=(json.dumps(record,sort_keys=True,separators=(',',':'),ensure_ascii=True,allow_nan=False)+'\n').encode('ascii')
+    slots=[];primary=None
+    def owned_open(path,flags):
+        slots.append(None);index=len(slots)-1
+        slots[index]=os.open(path,flags|os.O_NOFOLLOW|os.O_CLOEXEC,0o600)
+        return slots[index]
+    try:
+        parent=owned_open(epoch,os.O_RDONLY|os.O_DIRECTORY)
+        info=os.fstat(parent)
+        require(stat.S_ISDIR(info.st_mode) and info.st_uid == os.getuid()
+            and stat.S_IMODE(info.st_mode) == 0o700)
+        fd=owned_open(epoch/'ancestor-refusal.json',os.O_RDWR|os.O_CREAT|os.O_EXCL)
+        position=0
+        while position < len(raw):
+            lease.fence();count=os.write(fd,raw[position:position+65536]);require(count > 0);position+=count
+        os.fsync(fd);before=old._witness(os.fstat(fd))
+        require(stat.S_ISREG(before[4]) and before[2] == os.getuid() and before[5] == 1
+            and stat.S_IMODE(before[4]) == 0o600 and before[6] == len(raw)
+            and os.pread(fd,len(raw)+1,0) == raw
+            and before == old._witness(os.stat('ancestor-refusal.json',dir_fd=parent,follow_symlinks=False)))
+        os.fsync(parent)
+    except BaseException as error:primary=error;raise
+    finally:
+        failure=None
+        for fd in reversed(slots):
+            if fd is not None:
+                try:os.close(fd)
+                except BaseException as error:
+                    if failure is None:failure=error
+        if failure is not None:
+            if primary is not None:raise primary from failure
+            raise failure
+    lease.fence()
     return record
 
 

@@ -155,6 +155,30 @@ class PublicSdkCustodyModels(unittest.TestCase):
         finally:
             owner.close()
 
+    def test_real_mtime_transition_keeps_current_held_join_and_refuses_original_witness(self):
+        actual_mount = public._mount
+        def readonly(fd):
+            mount, filesystem, flags = actual_mount(fd)
+            return mount, filesystem, flags | os.ST_RDONLY
+        with patch.object(public, "_mount", side_effect=readonly):
+            owner = public.Directory(self.path, self.domain)
+            try:
+                before = owner.original[-1][7]
+                os.utime(self.path, ns=(before + 21006727450, before + 21006727450))
+                with self.assertRaisesRegex(ValueError, "current-ancestor-witness") as caught:
+                    owner.check()
+                record = public.ancestor_refusal(caught.exception)
+                self.assertEqual(record["expected"]["mtime_ns"], before)
+                self.assertEqual(record["current"]["mtime_ns"], before + 21006727450)
+                self.assertEqual(record["current"], record["held"])
+                self.assertEqual(record["named_before"], record["current"])
+                for name in ("device", "inode", "uid", "gid", "mode", "nlink", "size"):
+                    self.assertEqual(record["expected"][name], record["current"][name])
+                self.assertEqual(record["expected_mount"], record["current_mount"])
+                self.assertEqual(record["expected_mount"], record["held_mount"])
+            finally:
+                owner.close()
+
     def test_selected_witness_mismatch_has_expected_current_held_and_mount(self):
         owner = public.Directory(self.path, self.domain)
         try:

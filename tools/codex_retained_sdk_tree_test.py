@@ -425,21 +425,43 @@ class RetainedTreeProducerModels(unittest.TestCase):
         with TinyCarrier() as tiny, DeclaredTreeFixture(tiny) as fixture:
             armed = [False]
             actual_selected, actual_recipe = public.Directory._selected, producer._recipe
+            actual_execution_path = producer._execution_path
             def selected(owner, info, mount):
                 return info if armed[0] else actual_selected(owner, info, mount)
             def recipe(*args, **kwargs):
                 armed[0] = True
                 return actual_recipe(*args, **kwargs)
+            def execution_path(value):
+                if value == str(fixture.tree_epoch):
+                    raise OSError(30, "Read-only file system")
+                return actual_execution_path(value)
             with patch.object(public.Directory, "_selected", selected), \
-                    patch.object(producer, "_recipe", recipe):
+                    patch.object(producer, "_recipe", recipe), \
+                    patch.object(producer, "_execution_path", execution_path):
                 with self.assertRaisesRegex(ValueError, "current-ancestor-witness"):
                     producer.materialize(fixture.materialize_args())
-            path = fixture.tree_epoch / "ancestor-refusal.json"
+            path = fixture.output / "ancestor-refusal.json"
             raw = path.read_bytes()
             record = core.decode(raw)
-            self.assertEqual(tree_guard.ancestor_refusal(fixture.tree_epoch), record)
             self.assertEqual(record["category"], "current-ancestor-witness")
             self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+            self.assertFalse((fixture.tree_epoch / "ancestor-refusal.json").exists())
+            with patch.object(tree_guard.kernel.resident, "PUBLIC_ROOTS", (fixture.root,)), \
+                    patch.object(tree_guard.cache, "trusted_directory",
+                        lambda path: os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)):
+                lease = tree_guard.SDKTreeDependencyLease(fixture.root, fixture.key, fixture.tree_epoch.name,
+                    checkout=fixture.root, source_commit=fixture.context["SOURCE_COMMIT"],
+                    graph_sha256=fixture.context["GRAPH_SHA256"], entry=int(fixture.context["ENTRY_NS"]),
+                    deadline=int(fixture.context["DEADLINE_NS"]), profile=tree_guard.PRODUCER)
+                try:
+                    lease.capture_ready = True
+                    lease.fence = lambda: None
+                    self.assertEqual(tree_guard.capture_ancestor_refusal(lease, fixture.tree_epoch), record)
+                finally:
+                    lease.close()
+            canonical = fixture.tree_epoch / "ancestor-refusal.json"
+            self.assertEqual(tree_guard.ancestor_refusal(fixture.tree_epoch), record)
+            self.assertEqual(stat.S_IMODE(canonical.stat().st_mode), 0o600)
             self.assertNotIn(b"synthetic public code input", raw)
             self.assertNotIn(b"synthetic locked tool closure input", raw)
             self.assertNotIn(b"/private/token", raw)
