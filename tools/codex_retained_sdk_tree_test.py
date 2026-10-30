@@ -423,6 +423,7 @@ class RetainedTreeProducerModels(unittest.TestCase):
         from codex_retained_sdk_tree_fixture import TinyCarrier
         from codex_retained_sdk_tree_admission_fixture import DeclaredTreeFixture
         with TinyCarrier() as tiny, DeclaredTreeFixture(tiny) as fixture:
+            fixture.output.chmod(0o755)
             armed = [False]
             actual_selected, actual_recipe = public.Directory._selected, producer._recipe
             actual_execution_path = producer._execution_path

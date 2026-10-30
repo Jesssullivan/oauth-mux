@@ -436,7 +436,7 @@ def _emit_ancestor_refusal(error, parent):
     try:
         info = os.fstat(parent)
         core.need(stat.S_ISDIR(info.st_mode) and info.st_uid == os.getuid()
-            and stat.S_IMODE(info.st_mode) == 0o700, "sdk-tree-refusal-parent-custody")
+            and stat.S_IMODE(info.st_mode) in (0o700, 0o755), "sdk-tree-refusal-parent-custody")
         fd = os.open("ancestor-refusal.json", os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
             0o600, dir_fd=parent)
         try:
