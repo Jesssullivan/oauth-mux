@@ -7,7 +7,7 @@
   "upstream_tag_object": "ac21625ddf7f9dd5f34b2802212cf20295fdff95",
   "upstream_commit": "00c972ed5d6ff6499317fd41b7f23605b8e6850d",
   "patch_file": "codex-0.157-auth-broker.patch",
-  "patch_sha256": "4a236da5663485458744375f8844898682d4b9f160fd37c00e912fd7cd2e76c3",
+  "patch_sha256": "6e1bedf155f5cd2d64080cd6b3270e1efbc03a925803976610e6a488b9285698",
   "base_sha256": "a3b5e866401a055ae55a4cb64e3feb6a7ff414dae7150bdc9fab70a8d26dd494",
   "binary_overlay_file": "binary-overlay.tar.gz",
   "binary_overlay_sha256": "be1a71b46dae300e3e4497d2bed3fc82a3efb2b0e954b31527df7c4bd2e08f7e",
@@ -298,7 +298,7 @@
     },
     "codex-rs/core/src/client.rs": {
       "before_sha256": "0d590b240bdbfeafacbe597a02e4bdce467f8850d597814f214184dfb89ee510",
-      "after_sha256": "5fe12755e4220b702800e2767bd66428c1eb2d03038f61e8af411499ba62b4b0",
+      "after_sha256": "ce1daff63144c02b1f1794322f41b674cee6e7e57e9316bd9959470e57eb8d52",
       "representation": "patch"
     },
     "codex-rs/core/src/codex_thread.rs": {

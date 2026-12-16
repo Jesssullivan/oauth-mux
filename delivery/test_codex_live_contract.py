@@ -13,21 +13,38 @@ import test_installed_codex_live_continuity as fixture
 def receipt():
     return {
         "schema_version": 1,
-        "scope": "operator_drain_same_process_completed_turn_substitution",
+        "scope": "accepted_history_cold_resume_and_operator_drain_same_process_substitution",
         "transition_reason": "operator_drain", "application": "omux-maintained-codex",
-        "application_version": "0.157.0", "model": "fixture-model", "provider_usage_records": 2,
+        "application_version": "0.157.0", "model": "fixture-model", "provider_usage_records": 3,
         "native_context_mode": "text_transcript_v1", "reasoning_summary": "none", "reasoning_effort": "low",
         "minimum_reasoning_effort_verified": True, "native_detach_proven": False,
         "integration_restoration_proven": False,
         "upstream_commit": "a" * 40, "candidate_patch_sha256": "b" * 64,
         "runtime_archive_sha256": "c" * 64, "accounts": ["account_a", "account_b"],
-        "submitted_turns": 2, "accepted_completed_turns": 2, "tool_calls": 0,
+        "submitted_turns": 3, "accepted_completed_turns": 3, "tool_calls": 0,
         "same_process": True, "same_native_owner": True, "same_native_thread": True,
         "native_store_identity_preserved": True, "accepted_history_prefix_preserved": True,
-        "accepted_work_repeated": False, "empty_native_resume_checkpoint_proven": True,
-        "accepted_history_cold_resume_proven": False, "provider_rejection_handoff_proven": False,
+        "accepted_work_repeated": False, "empty_native_resume_checkpoint_proven": False,
+        "accepted_history_cold_resume_proven": True, "provider_rejection_handoff_proven": False,
         "concurrent_handoff_proven": False, "full_native_account_lifecycle_proven": False,
     }
+
+
+def golden_receipt():
+    value = receipt()
+    value.update(scope=fixture.GOLDEN_SCOPE, transition_reason="provider_rejection",
+        submitted_turns=6, accepted_completed_turns=5, provider_usage_records=5, tool_calls=2,
+        native_detach_proven=True, native_attach_proven=True,
+        provider_rejection_handoff_proven=True, provider_rejection_status=429,
+        concurrent_handoff_proven=True, native_tools_preserved=True, native_approvals_preserved=True,
+        opaque_context_cross_account_reused=False, accepted_stream_ambiguity_fenced=True,
+        eof_ambiguity_fenced=True, tool_ambiguity_fenced=True)
+    return value
+
+
+def accepted_report(event="accepted"):
+    return {"event": event, "response_started": True, "pre_acceptance": False}
+
 
 def history(events):
     return ((), (), b"", b"".join(json.dumps(item).encode() + b"\n" for item in events))
@@ -43,6 +60,73 @@ def completed_events():
     ]
 
 class LiveContractTest(unittest.TestCase):
+    def test_two_turn_same_process_receipt_cannot_inherit_three_turn_resume_scope(self):
+        three = receipt()
+        two = {**three,"scope":"operator_drain_same_process_completed_turn_substitution",
+            "submitted_turns":2,"accepted_completed_turns":2,"provider_usage_records":2,
+            "empty_native_resume_checkpoint_proven":True,"accepted_history_cold_resume_proven":False}
+        fixture.validate_same_process_receipt(two)
+        fixture.validate_receipt(three)
+        with self.assertRaises(ValueError):
+            fixture.validate_receipt(two)
+        with self.assertRaises(ValueError):
+            fixture.validate_same_process_receipt(three)
+
+    def test_initial_accepted_turn_real_loop_has_one_send_and_no_repeat(self):
+        scenario = fixture.LiveScenario({"model":"fixture-model","authorized_source_paths":[]})
+        scenario.accounts = ["a","b"]
+        prompt = fixture.submitted_text_prompt("OMUX_INITIAL_DONE", "00"*16)
+        events = completed_events()
+        events[0]["payload"]["content"][0]["text"] = prompt
+        events[1]["payload"]["content"][0]["text"] = "OMUX_INITIAL_DONE"
+        events[-1]["payload"]["last_agent_message"] = "OMUX_INITIAL_DONE"
+        accepted = history(events)
+        report = {"event":"accepted","response_started":True,"pre_acceptance":False}
+        record = {"request_id":"initial","alternate":None,"first":{"account_handle":"a",
+            "state":"completed","accepted_report":report,
+            "terminal_report":{**report,"event":"completed"}}}
+        empty = {"records":[],"pending_requests":False,"pending_outcomes":False}
+        audit = {**empty,"records":[record],"binding":{"account_handle":"a"}}
+        terminal = mock.Mock()
+        terminal.process.pid = 10
+        observed = {"nativeRef":"original"}
+        with mock.patch.object(scenario,"audit",side_effect=[empty,audit]), \
+                mock.patch.object(scenario,"history",return_value=accepted), \
+                mock.patch.object(fixture.os,"urandom",return_value=bytes(16)), \
+                mock.patch.object(fixture.tui,"process_witness",return_value="witness"), \
+                mock.patch.object(fixture.tui,"status",return_value=observed):
+            self.assertEqual(scenario.first_accepted_history(None,None,"thread",terminal,None,observed),accepted)
+            with self.assertRaises(ValueError):
+                scenario.first_accepted_history(None,None,"thread",terminal,None,observed)
+        terminal.send.assert_called_once_with(prompt+"\r")
+        self.assertEqual(scenario.initial_accepted["request_id"],"initial")
+
+    def test_accepted_resume_refuses_missing_work_old_process_ref_and_changed_prefix(self):
+        scenario = fixture.LiveScenario({"model":"fixture-model","authorized_source_paths":[]})
+        terminal = mock.Mock()
+        terminal.process.pid = 11
+        before = ((),(1,2),b"",b"accepted\n")
+        with self.assertRaises(ValueError):
+            scenario.verify_accepted_resume(before,before,"thread",terminal,{"nativeRef":"new"})
+        scenario.initial_accepted = {"history":before,"pid":10,"native_ref":"old"}
+        for pid,reference,changed in ((10,"new",before),(11,"old",before),
+                (11,"new",((),(1,2),b"",b"changed\n"))):
+            terminal.process.pid = pid
+            with self.assertRaises(ValueError):
+                scenario.verify_accepted_resume(changed,before,"thread",terminal,{"nativeRef":reference})
+        terminal.process.pid = 11
+        with mock.patch.object(fixture.tui,"resumed_history") as checkpoint:
+            scenario.verify_accepted_resume(before,before,"thread",terminal,{"nativeRef":"new"})
+        checkpoint.assert_called_once_with(before,before,"thread")
+        self.assertTrue(scenario.accepted_resume_verified)
+
+    def test_handoff_refuses_before_verified_accepted_resume_without_sending(self):
+        scenario = fixture.LiveScenario({"model":"fixture-model","authorized_source_paths":[]})
+        terminal = mock.Mock()
+        with self.assertRaises(ValueError):
+            scenario.prove(None,None,None,terminal,None,None,None,None,None)
+        terminal.send.assert_not_called()
+
     def setUp(self):
         self.scenario = fixture.LiveScenario({"model": "fixture-model", "authorized_source_paths": []})
         self.previous = history([])
@@ -196,6 +280,32 @@ class LiveContractTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             fixture.validate_receipt({**value, "candidate_patch_sha256": "b" * 64})
 
+    def test_protocol_history_receipt_accepts_only_the_exact_new_four_patch_identity(self):
+        value = receipt()
+        del value["candidate_patch_sha256"]
+        value.update(runtime_kind=fixture.FRESH_KIND,
+                     candidate_patch_sha256s=list(fixture.PROTOCOL_HISTORY_PATCHES))
+        fixture.validate_receipt(value)
+        for pins in (["b"*64]*4, list(reversed(fixture.PROTOCOL_HISTORY_PATCHES)),
+                     fixture.PROTOCOL_HISTORY_PATCHES+["c"*64]):
+            with self.subTest(pins=pins), self.assertRaises(ValueError):
+                fixture.validate_receipt({**value,"candidate_patch_sha256s":pins})
+
+    def test_protocol_history_runtime_identity_requires_its_distinct_chain(self):
+        chain = {"upstream_commit":"a"*40,"patch_sha256":list(fixture.PROTOCOL_HISTORY_PATCHES)}
+        with self.assertRaises(ValueError):
+            fixture.runtime_identity({"kind":fixture.FRESH_KIND,"chain":chain},"fresh")
+        chain["native_protocol_history"] = {
+            "protocol":{"kind":"omux-protocol-history-native-checks-v1","stage":1},
+            "schema":{"kind":"omux-protocol-history-native-checks-v1","stage":2},
+            "cli":{"kind":"omux-protocol-history-cli-qualification-v1"},
+            "artifact_envelopes":{},"artifact_files":{}}
+        self.assertEqual(fixture.runtime_identity({"kind":fixture.FRESH_KIND,"chain":chain},"fresh")
+                         ["candidate_patch_sha256s"],fixture.PROTOCOL_HISTORY_PATCHES)
+        chain["native_protocol_history"]["protocol"]["stage"] = True
+        with self.assertRaises(ValueError):
+            fixture.runtime_identity({"kind":fixture.FRESH_KIND,"chain":chain},"fresh")
+
     def test_runtime_selection_preserves_default_and_refuses_implicit_or_duplicate_fresh_kind(self):
         self.assertEqual(fixture.runtime_arguments(["bundle", "candidate", "receipt"]),
                          ("retained", None, ["bundle", "candidate", "receipt"]))
@@ -275,7 +385,7 @@ class LiveContractTest(unittest.TestCase):
                          {"upstream_commit": "a" * 40, "candidate_patch_sha256": "b" * 64})
 
     def test_receipt_rejects_broader_claims(self):
-        for field in ("accepted_history_cold_resume_proven", "provider_rejection_handoff_proven",
+        for field in ("empty_native_resume_checkpoint_proven", "provider_rejection_handoff_proven",
                       "concurrent_handoff_proven", "full_native_account_lifecycle_proven",
                       "native_detach_proven", "integration_restoration_proven"):
             value = receipt()
@@ -292,7 +402,7 @@ class LiveContractTest(unittest.TestCase):
 
     def test_receipt_rejects_replay_tools_and_integer_booleans(self):
         for key, replacement in (("tool_calls", 1), ("accepted_work_repeated", True),
-                                 ("same_process", 1), ("submitted_turns", 3)):
+                                 ("same_process", 1), ("submitted_turns", 2)):
             value = receipt()
             value[key] = replacement
             with self.subTest(field=key), self.assertRaises(ValueError):
@@ -345,6 +455,247 @@ class LiveContractTest(unittest.TestCase):
         events = completed_events()
         events[1]["payload"]["content"][0]["text"] = "fixture unexpected output"
         self.assertFalse(self.complete(events))
+
+    def test_golden_receipt_requires_each_observed_acceptance_predicate(self):
+        for status in (401, 403, 429):
+            value = golden_receipt()
+            value["provider_rejection_status"] = status
+            fixture.validate_golden_receipt(value)
+        for field in ("native_detach_proven", "native_attach_proven", "provider_rejection_handoff_proven",
+                      "concurrent_handoff_proven", "native_tools_preserved", "native_approvals_preserved",
+                      "accepted_stream_ambiguity_fenced", "eof_ambiguity_fenced", "tool_ambiguity_fenced"):
+            value = golden_receipt()
+            value[field] = False
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                fixture.validate_golden_receipt(value)
+        for field in ("accepted_work_repeated", "opaque_context_cross_account_reused",
+                      "integration_restoration_proven", "full_native_account_lifecycle_proven"):
+            value = golden_receipt()
+            value[field] = True
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                fixture.validate_golden_receipt(value)
+        for field, replacement in (("provider_rejection_status", 400), ("provider_rejection_status", True),
+                                   ("tool_calls", 0), ("accepted_completed_turns", 6)):
+            value = golden_receipt()
+            value[field] = replacement
+            with self.subTest(field=field, replacement=replacement), self.assertRaises(ValueError):
+                fixture.validate_golden_receipt(value)
+        with self.assertRaises(ValueError):
+            fixture.validate_receipt(golden_receipt())
+
+    def test_concurrency_requires_both_requests_pending_in_the_same_observation(self):
+        def record(identity, state, alternate=None):
+            return {"request_id": identity, "first": {"state": state}, "alternate": alternate}
+        for main_state, second_state in (("issued", "issued"), ("accepted", "accepted"),
+                                         ("rejected", "issued")):
+            main = record("main", main_state, {"state": "accepted"} if main_state == "rejected" else None)
+            second = record("second", second_state)
+            self.assertTrue(fixture.native_requests_in_flight(main, True, second, True))
+        for main, second in (
+            (record("main", "issued"), record("second", "completed")),
+            (record("main", "completed"), record("second", "issued")),
+            (record("main", "rejected", {"state": "completed"}), record("second", "issued")),
+        ):
+            self.assertFalse(fixture.native_requests_in_flight(main, True, second, True))
+        self.assertFalse(fixture.native_requests_in_flight(
+            record("main", "issued"), False, record("second", "issued"), True))
+        self.assertFalse(fixture.native_requests_in_flight(
+            record("main", "issued"), True, record("second", "issued"), False))
+        with self.assertRaises(ValueError):
+            fixture.native_requests_in_flight(record("same", "issued"), True,
+                                              record("same", "issued"), True)
+
+    def test_provider_handoff_classifier_requires_real_safe_rejection_shape(self):
+        def record(status):
+            return {"request_id": "fixture-request", "first": {
+                "account_handle": "a", "issued_sequence": 1, "state": "rejected", "accepted_report": None,
+                "terminal_report": {"event": "rejected", "pre_acceptance": True,
+                                    "response_started": False, "status": status}}, "alternate": {
+                "account_handle": "b", "issued_sequence": 2, "state": "completed",
+                "accepted_report": accepted_report(), "terminal_report": accepted_report("completed")}}
+        for status in (401, 403, 429):
+            self.assertEqual(fixture.provider_rejection_handoff(record(status), "a", ["a", "b"]), (status, "b"))
+        mutations = []
+        for change in (
+            lambda value: value["first"].update(accepted_report=accepted_report()),
+            lambda value: value["first"]["terminal_report"].update(response_started=True),
+            lambda value: value["first"]["terminal_report"].update(pre_acceptance=False),
+            lambda value: value["first"]["terminal_report"].update(status=500),
+            lambda value: value.update(alternate=None),
+            lambda value: value["alternate"].update(account_handle="a"),
+            lambda value: value["alternate"].update(state="abandoned"),
+        ):
+            value = record(429)
+            change(value)
+            mutations.append(value)
+        for value in mutations:
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                fixture.provider_rejection_handoff(value, "a", ["a", "b"])
+
+    def test_accepted_ambiguity_classifier_never_admits_preacceptance_or_alternate(self):
+        value = {"request_id": "fixture-ambiguous", "alternate": None, "first": {
+            "account_handle": "b", "state": "abandoned", "accepted_report": accepted_report(),
+            "terminal_report": accepted_report("abandoned")}}
+        self.assertIs(fixture.accepted_ambiguity(value), value["first"])
+        for change in (
+            lambda row: row.update(alternate={"state": "completed"}),
+            lambda row: row["first"].update(state="completed"),
+            lambda row: row["first"].update(accepted_report=None),
+            lambda row: row["first"]["accepted_report"].update(pre_acceptance=True),
+            lambda row: row["first"]["terminal_report"].update(response_started=False),
+        ):
+            changed = copy.deepcopy(value)
+            change(changed)
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                fixture.accepted_ambiguity(changed)
+
+    def test_tool_success_and_post_tool_eof_are_distinct_rollout_predicates(self):
+        prompt, output = fixture.submitted_tool_prompt("OMUX_INITIAL_DONE", "1" * 32)
+        call = {"type": "response_item", "payload": {"type": "function_call", "name": "shell",
+            "call_id": "fixture-call", "arguments": json.dumps({"command": ["printf", output]})}}
+        result = {"type": "response_item", "payload": {"type": "function_call_output",
+            "call_id": "fixture-call", "output": {"output": output}}}
+        events = completed_events()
+        events[0]["payload"]["content"][0]["text"] = prompt
+        for item in events[1:]:
+            if item["type"] == "response_item":
+                item["payload"]["content"][0]["text"] = "OMUX_INITIAL_DONE"
+            elif item["type"] == "event_msg":
+                item["payload"]["last_agent_message"] = "OMUX_INITIAL_DONE"
+        events[1:1] = [call, result]
+        completed = self.scenario.completed_turn(history(events), self.previous,
+                                                  "OMUX_INITIAL_DONE", prompt, output)
+        self.assertIsNotNone(completed)
+        mismatched = copy.deepcopy(events)
+        mismatched[2]["payload"]["call_id"] = "different-call"
+        self.assertIsNone(self.scenario.completed_turn(history(mismatched), self.previous,
+                                                        "OMUX_INITIAL_DONE", prompt, output))
+        self.scenario.register_turn_tools(completed)
+        with self.assertRaises(ValueError):
+            self.scenario.register_turn_tools(completed)
+        ambiguous_events = [events[0], call, result, {"type": "event_msg", "payload": {
+            "type": "stream_error", "codex_error_info": {"type": "response_stream_disconnected"}}}]
+        ambiguous = self.scenario.ambiguous_tool_turn(history(ambiguous_events), self.previous, prompt, output)
+        self.assertIsNotNone(ambiguous)
+        ambiguous_events.append({"type": "event_msg", "payload": {"type": "turn_aborted"}})
+        self.assertIsNotNone(self.scenario.ambiguous_tool_turn(history(ambiguous_events), self.previous,
+                                                                 prompt, output))
+        ambiguous_events.pop()
+        self.assertIsNone(self.scenario.completed_turn(history(ambiguous_events), self.previous,
+                                                        "OMUX_INITIAL_DONE", prompt, output))
+        ambiguous_events[-1]["payload"]["codex_error_info"] = {"type": "other"}
+        self.assertIsNone(self.scenario.ambiguous_tool_turn(history(ambiguous_events), self.previous,
+                                                              prompt, output))
+
+    def test_tool_classifier_rejects_shell_chaining_extra_work_and_inexact_output(self):
+        prompt, output = fixture.submitted_tool_prompt("OMUX_INITIAL_DONE", "3" * 32)
+        call = {"type": "response_item", "payload": {"type": "function_call", "name": "shell",
+            "call_id": "fixture-call", "arguments": json.dumps({"command": ["printf", output]})}}
+        result = {"type": "response_item", "payload": {"type": "function_call_output",
+            "call_id": "fixture-call", "output": {"output": output}}}
+        events = completed_events()
+        events[0]["payload"]["content"][0]["text"] = prompt
+        events[1:1] = [call, result]
+        bad_arguments = [
+            {"command": ["sh", "-c", "printf " + output + "; printf " + output]},
+            {"command": ["printf", output, output]},
+            {"command": ["printf", output], "env": {"fixture": "extra"}},
+            {"command": ["printf", output], "with_escalated_permissions": True},
+        ]
+        for arguments in bad_arguments:
+            changed = copy.deepcopy(events)
+            changed[1]["payload"]["arguments"] = json.dumps(arguments)
+            with self.subTest(arguments=arguments), self.assertRaises(ValueError):
+                self.scenario.completed_turn(history(changed), self.previous, "OMUX_A_DONE", prompt, output)
+        for raw in ('{"command":["printf","unterminated"]',
+                    '{"command":["printf"],"command":["printf"]}'):
+            changed = copy.deepcopy(events)
+            changed[1]["payload"]["arguments"] = raw
+            with self.subTest(raw=raw), self.assertRaises(ValueError):
+                self.scenario.completed_turn(history(changed), self.previous, "OMUX_A_DONE", prompt, output)
+        for bad_output in ({"output": output + output}, {"output": output, "success": False},
+                           {"output": output, "metadata": {"stdout": output + output}}):
+            changed = copy.deepcopy(events)
+            changed[2]["payload"]["output"] = bad_output
+            with self.subTest(output=bad_output), self.assertRaises(ValueError):
+                self.scenario.completed_turn(history(changed), self.previous, "OMUX_A_DONE", prompt, output)
+        extra_call = copy.deepcopy(events)
+        extra_call.insert(3, copy.deepcopy(call))
+        self.assertIsNone(self.scenario.completed_turn(history(extra_call), self.previous,
+                                                        "OMUX_A_DONE", prompt, output))
+        reversed_tools = copy.deepcopy(events)
+        reversed_tools[1], reversed_tools[2] = reversed_tools[2], reversed_tools[1]
+        self.assertIsNone(self.scenario.completed_turn(history(reversed_tools), self.previous,
+                                                        "OMUX_A_DONE", prompt, output))
+        changed = copy.deepcopy(events)
+        changed.append({"type": "event_msg", "payload": {"type": "exec_command_begin",
+            "call_id": "fixture-call", "command": ["printf", "unexpected"]}})
+        with self.assertRaises(ValueError):
+            self.scenario.completed_turn(history(changed), self.previous, "OMUX_A_DONE", prompt, output)
+        changed = copy.deepcopy(events)
+        changed.append({"type": "event_msg", "payload": {"type": "exec_command_begin",
+            "call_id": "other", "command": ["printf", output]}})
+        self.assertIsNone(self.scenario.completed_turn(history(changed), self.previous,
+                                                        "OMUX_A_DONE", prompt, output))
+        changed = copy.deepcopy(events)
+        changed.extend({"type": "event_msg", "payload": {"type": kind, "call_id": "fixture-call",
+            "command": ["printf", output], "exit_code": 0}} for kind in
+            ("exec_command_begin", "exec_command_begin"))
+        self.assertIsNone(self.scenario.completed_turn(history(changed), self.previous,
+                                                        "OMUX_A_DONE", prompt, output))
+
+    def test_opaque_or_incremental_native_context_fails_cross_account_portability(self):
+        prompt, output = fixture.submitted_tool_prompt("OMUX_INITIAL_DONE", "2" * 32)
+        def tool_history(arguments):
+            return history([{"type": "response_item", "payload": {
+                "type": "function_call", "name": "shell", "call_id": "fixture", "arguments": arguments}}])
+        self.scenario.require_portable_history(tool_history(json.dumps({
+            "command": ["printf", output], "metadata": {"portable": [True, {"text": "plain"}]}})))
+        for field in ("encrypted_content", "encrypted_function_args", "file_id", "previous_response_id"):
+            value = tool_history(json.dumps({field: "opaque", "command": output}))
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                self.scenario.require_portable_history(value)
+            nested = tool_history(json.dumps({"command": ["printf", output],
+                "nested": [{"still_nested": {field: "opaque"}}]}))
+            with self.subTest(field=field, nested=True), self.assertRaises(ValueError):
+                self.scenario.require_portable_history(nested)
+        for raw in ('{"command":["printf","unterminated"]',
+                    '{"command":["printf"],"command":["printf"]}',
+                    json.dumps({"command": ["printf", output], "padding": "x" * 65536})):
+            with self.subTest(raw_length=len(raw)), self.assertRaises(ValueError):
+                self.scenario.require_portable_history(tool_history(raw))
+        with self.assertRaises(ValueError):
+            self.scenario.require_portable_history(history([{"type": "compacted", "payload": {}}]))
+
+    def test_safe_reattach_uses_observed_selector_and_preserves_native_history(self):
+        scenario = fixture.LiveScenario({"model": "fixture-model"}, golden=True)
+        terminal = mock.Mock()
+        terminal.process.pid = 314
+        before = history([])
+        observed = {"ownerId": "a" * 64, "processNonce": "b" * 64, "endpointGeneration": "2",
+            "threadInstanceGeneration": "3", "nativeRef": {"attachment_generation": "4"},
+            "registrationOperationId": "c" * 64, "detachOperationId": "d" * 64}
+        attached = {**observed, "disposition": "attached", "nativeRef": {"attachment_generation": "5"},
+                    "registrationOperationId": "e" * 64, "detachOperationId": None}
+        calls = []
+        def cli(method, params=None):
+            calls.append((method, params))
+            if method == "system.health":
+                return {"revision": 7}
+            return {"registered": True, "operation_id": "e" * 64, "native_ref": attached["nativeRef"]}
+        with mock.patch.object(scenario, "history", return_value=before), \
+                mock.patch.object(fixture.tui, "status", return_value=attached), \
+                mock.patch.object(fixture.tui, "process_witness", return_value="witness"), \
+                mock.patch.object(fixture.tui, "detach") as detach, \
+                mock.patch.object(fixture.os, "urandom", return_value=bytes.fromhex("e" * 64)):
+            scenario.prove_safe_reattach(cli, Path("/fixture-home"), "fixture-thread", terminal,
+                                         Path("/fixture-endpoint"), observed, before)
+        self.assertTrue(scenario.safe_reattach_proven)
+        self.assertEqual(calls[0][0], "system.health")
+        self.assertEqual(calls[1][0], "integrations.attach")
+        self.assertEqual(calls[1][1]["owner_id"], observed["ownerId"])
+        self.assertEqual(calls[1][1]["expected_revision"], 7)
+        detach.assert_called_once_with(cli, Path("/fixture-endpoint"), "fixture-thread", attached)
 
 if __name__ == "__main__":
     unittest.main()

@@ -13,18 +13,15 @@ import yoga_executable_qualification as executable
 UUID = re.compile('[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}')
 INVENTORY = '2be4ecfe05837c67a7267aa216dbae683f2d44d07e96198d3475f3fbd124c7f8'
 SOURCE_RECEIPT = 'f52825eb9235da1e5c23beb51536b390ef81b1dd2ba5c604f8a6ace40b11f50a'
-# Raw registered closure bytes recorded in the exact d631 guard receipt.
-# The unchanged inventory separately records its canonical action manifest
-# as b24fb333... and the same registered object as this raw digest.
-NATIVE = '7f19ccff61a0d5981641a73ab65067eac6de77e13e146b4be06ac6b36652bd41'
+# Current locked native manifest; historical guard receipts keep their original pins.
+NATIVE = 'b2ab4ee9ac6c65c1726dc5efb39d4bf46d0607972bf36f2bcffdb2ba7619655e'
 TOOLS = {
     # execution_guard.immutable resolves this generation's python3 -> python3.13.
-    # The store root/bootstrap manifest/inventory generation remain unchanged.
     'python': '/nix/store/0r6k8xa2kgqyp3r4v2w7yrb80ma2iawm-python3-3.13.12/bin/python3.13',
     'systemd_run': '/nix/store/9rpism89x6lyjcwzzkp6kana25rs03nn-systemd-260.1/bin/systemd-run',
     'systemctl': '/nix/store/9rpism89x6lyjcwzzkp6kana25rs03nn-systemd-260.1/bin/systemctl',
     'bazel': '/nix/store/ia8gp7v2h790lwdx7a7p5clh063v0qy1-bazel-9.0.1/bin/bazel',
-    'closure': '/nix/store/12waya019j1aiimr0j91lpdfk145xi9i-omux-bazel-closure',
+    'closure': '/nix/store/aiw694rb56ks35nbzwvfc84pjxyjssgb-omux-bazel-closure',
     'bootstrap_closure': executable.BOOTSTRAP_ROOT,
     'zig_sdk': '/nix/store/vv1k6176b445ln4dphbx1k29wagrin3z-zig-sdk-0.17.0',
     'java_home': '/nix/store/siln89j8b6k5wdzw4asl69bma0k96nns-openjdk-headless-21.0.10+7',
@@ -67,7 +64,7 @@ def finite(arguments, manager, epoch, unrelated):
 
 def tools(actual, native_sha256, bootstrap_sha256):
     require(actual == TOOLS and native_sha256 == NATIVE and bootstrap_sha256 == executable.BOOTSTRAP_SHA,
-            'unchanged-d631-controller-tools-required')
+            'current-locked-controller-tools-required')
 
 def qualification(value):
     require(type(value) is dict and set(value) == QUALIFICATION_FIELDS
@@ -206,15 +203,23 @@ def prior_receipt(receipt, epoch, graph_sha256, expected_limits, expected_lock):
             and executable.SHA.fullmatch(record['qualification']['sha256']), 'guard-owned-qualification-extraction-required')
     return record['qualification']['sha256']
 
-def select_prior(epoch, graph_sha256, expected_limits, deadline_ns, expected_lock):
+def select_prior(epoch, graph_sha256, expected_limits, deadline_ns, expected_lock, *, reserved=False, source_commit=None):
     """Called only under existing HOME execution lock; no caller path/hash."""
+    require(type(reserved) is bool, 'closed-prior-qualification-kind-required')
+    require(type(source_commit) is str and re.fullmatch('[a-f0-9]{40}', source_commit) is not None
+            if reserved else source_commit is None, 'exact-reserved-prior-source-required')
     require(type(epoch) is str and UUID.fullmatch(epoch), 'exact-prior-qualify-epoch-required')
     directory = trusted_directory(profile.STATE / epoch, deadline_ns)
     try:
         directory_identity = witness(os.fstat(directory))
         receipt_data, receipt_identity = read_owned(directory, 'receipt.json', 1024 * 1024, deadline_ns, capture=True)
         receipt = decode(receipt_data)
-        approved = prior_receipt(receipt, epoch, graph_sha256, expected_limits, expected_lock)
+        if reserved:
+            from guard_yoga_controller_qualify_reserved import prior_receipt as validate_prior
+        else:
+            validate_prior = prior_receipt
+        approved = validate_prior(receipt, epoch, graph_sha256, expected_limits, expected_lock,
+            **({'source_commit':source_commit} if reserved else {}))
         content, content_identity = read_owned(directory, 'qualification.json', 16384, deadline_ns, capture=True)
         require(hashlib.sha256(content).hexdigest() == approved, 'guard-extraction-digest-differs')
         require(canonical(qualification(decode(content))) == content, 'guard-extraction-not-canonical')
@@ -233,8 +238,8 @@ def select_prior(epoch, graph_sha256, expected_limits, deadline_ns, expected_loc
     finally:
         close_directory(directory)
 
-def recheck(prior, graph_sha256, expected_limits, deadline_ns, expected_lock):
-    require(select_prior(prior['producer_epoch'], graph_sha256, expected_limits, deadline_ns, expected_lock) == prior,
+def recheck(prior, graph_sha256, expected_limits, deadline_ns, expected_lock, *, reserved=False, source_commit=None):
+    require(select_prior(prior['producer_epoch'], graph_sha256, expected_limits, deadline_ns, expected_lock, reserved=reserved, source_commit=source_commit) == prior,
             'prior-guard-qualification-chain-changed-before-launch')
 
 def extract(log, deadline_ns):

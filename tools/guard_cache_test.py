@@ -47,6 +47,37 @@ class CacheTest(unittest.TestCase):
             (root / 'tools' / 'repository.py').write_text('repository-rule-two')
             self.assertNotEqual(first, graph_digest(root)[0])
 
+    def test_graph_binds_bazel_package_exclusions(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / 'BUILD.bazel').write_text('graph')
+            first, selected = graph_digest(root)
+            (root / '.bazelignore').write_text('captures\n')
+            second, selected = graph_digest(root)
+            self.assertNotEqual(first, second)
+            self.assertEqual(selected, ['.bazelignore', 'BUILD.bazel'])
+
+    def test_graph_refuses_input_replacement_during_digest(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / 'BUILD.bazel'
+            source.write_text('original')
+            original_open = os.open
+            replaced = False
+
+            def replacing_open(path, flags, *args, **kwargs):
+                nonlocal replaced
+                descriptor = original_open(path, flags, *args, **kwargs)
+                if Path(path) == source and not replaced:
+                    source.rename(root / 'retained-original')
+                    source.write_text('replacement')
+                    replaced = True
+                return descriptor
+
+            with patch('guard_cache.os.open', side_effect=replacing_open), self.assertRaises(ValueError):
+                graph_digest(root)
+            self.assertTrue(replaced)
+
     def test_key_binds_graph_and_tool_inputs(self):
         with tempfile.TemporaryDirectory() as directory:
             inputs = {'bazel': '/nix/store/example/bin/bazel', 'java': '/nix/store/jdk'}
@@ -91,8 +122,35 @@ class CacheTest(unittest.TestCase):
             root = Path(directory)
             (root / 'BUILD.bazel').write_text('graph')
             (root / 'external-graph').symlink_to(external, target_is_directory=True)
-            with self.assertRaises(ValueError):
+            with self.assertRaises(ValueError) as caught:
                 graph_digest(root)
+            self.assertEqual(str(caught.exception),
+                'external symlink directories cannot establish a complete graph binding: external-graph')
+            self.assertNotIn(str(external), str(caught.exception))
+
+    def test_root_output_links_are_excluded_without_following_them(self):
+        with tempfile.TemporaryDirectory() as directory, tempfile.TemporaryDirectory() as external:
+            root = Path(directory)
+            (root / 'BUILD.bazel').write_text('graph')
+            before = graph_digest(root)
+            for name in ('bazel-bin', 'bazel-out', 'bazel-testlogs', 'bazel-' + root.name):
+                (root / name).symlink_to(external, target_is_directory=True)
+            self.assertEqual(before, graph_digest(root))
+
+    def test_selected_graph_symlink_reports_only_repo_relative_path(self):
+        with tempfile.TemporaryDirectory() as directory, tempfile.TemporaryDirectory() as external:
+            root = Path(directory)
+            (root / 'BUILD.bazel').write_text('graph')
+            (root / 'tools').mkdir()
+            target = Path(external) / 'mutable.py'
+            target.write_text('unselected external bytes')
+            (root / 'tools' / 'mutable.py').symlink_to(target)
+            with self.assertRaises(ValueError) as caught:
+                graph_digest(root)
+            self.assertEqual(str(caught.exception),
+                'graph inputs must not be mutable external symlinks: tools/mutable.py')
+            self.assertNotIn(str(external), str(caught.exception))
+            self.assertNotIn('unselected external bytes', str(caught.exception))
 
     def test_only_root_direnv_operator_state_is_excluded(self):
         with tempfile.TemporaryDirectory() as directory, tempfile.TemporaryDirectory() as external:

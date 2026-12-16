@@ -4,11 +4,13 @@ import hashlib
 import os
 from pathlib import Path
 import stat
+import tempfile
 import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
+from guard_cache import graph_digest
 import yoga_session_qualification as qualification
 
 
@@ -153,6 +155,22 @@ class QualificationTests(unittest.TestCase):
         self.assertEqual(result, expected)
         self.assertTrue(opener.call_args.args[1] & os.O_NONBLOCK)
         self.assertEqual(sorted(call.args[0] for call in close.call_args_list), [7, 7, 8])
+
+    def test_graph_with_bazelignore_matches_guard_cache_digest(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "BUILD.bazel").write_text("graph")
+            (root / ".bazelignore").write_text("captures\n")
+
+            def open_parent(path, uid, deadline, now):
+                return os.open(Path(path).parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+
+            with patch.object(qualification.inputs, "valid_path"), \
+                    patch.object(qualification.inputs, "open_parent", side_effect=open_parent):
+                actual = qualification.graph_capture(root, self.deadline)
+            expected, selected = graph_digest(root)
+            self.assertEqual(selected, [".bazelignore", "BUILD.bazel"])
+            self.assertEqual(actual, expected)
 
     def test_graph_fifo_refuses_before_read_and_closes_held_file(self):
         with patch.object(qualification.inputs, "open_parent", return_value=7), \

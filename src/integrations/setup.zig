@@ -7,10 +7,13 @@ const paths = @import("../paths.zig");
 const envelope = @import("../envelope.zig");
 const git = @import("git.zig");
 const codex = @import("codex.zig");
+const claude = @import("claude.zig");
 const native_probe = @import("native_probe.zig");
 const inventory = @import("native_inventory.zig");
 const metadata = @import("../platform/file_metadata.zig");
 const mutation_authority = @import("../mutation_authority.zig");
+const nix_runtime = @import("nix_runtime_closure.zig");
+const runtime_deployment = @import("runtime_deployment.zig");
 extern "c" fn flock(fd: c.fd_t, operation: c_int) c_int;
 
 pub const maximum_config = 1024 * 1024;
@@ -20,7 +23,7 @@ const magic = "OMUXI001";
 const header_size = magic.len + Aead.nonce_length + Aead.tag_length;
 const record_header = 4 + 3 * 4 + 64 + 32 + 5 * 4;
 
-pub const Adapter = enum { git, codex };
+pub const Adapter = enum { git, codex, claude };
 // R-N13: this is an internal actor-derived permit, never an RPC assertion.
 // The actor verifies the sealed owner ledger and every request/lease fence.
 pub const NativeCustodyState = enum { install_ready, retain_ready, removal_pending, removal_ready };
@@ -64,6 +67,8 @@ pub const Options = struct {
     omux_version: []const u8,
     key: envelope.Key,
     native_custody: ?NativeCustody = null,
+    claude_endpoint: ?[]const u8 = null,
+    claude_activation: claude.Activation = .{},
     /// The engine supplies its already reply-reserved operation deadline.
     deadline: ?std.Io.Clock.Timestamp = null,
 };
@@ -131,10 +136,8 @@ const Phase = RegistryPhase;
 pub const RegistryWitness = struct { phase: RegistryPhase, transaction: [32]u8, capability_digest: [32]u8 };
 
 /// Internal retained-evidence format, not a control request or native claim.
-/// A future trusted installation producer must first validate the exact package
-/// and its independent source/producer receipts, collect installed ownership,
-/// then seal these facts and commit their plaintext digest with actor authority.
-/// No producer, record writer, wire method or registry migration exists yet.
+/// The trusted installation producer validates package and selected provenance;
+/// the opaque writer seals facts before the actor commits their digest.
 pub const RuntimeSelectionRecord = struct {
     schema_version: u8,
     channel: RuntimeChannel,
@@ -151,10 +154,16 @@ pub const RuntimeSelectionRecord = struct {
     launcher: RuntimeRole,
     backend: RuntimeRole,
     loader: RuntimeRole,
+    nix_closure: ?nix_runtime.Record = null,
+    installed_manifest_status: ?metadata.Metadata = null,
+    acquisition_contract: RuntimeAcquisitionContract = .unsupported,
+    deployment: ?RuntimeDeploymentWitness = null,
 };
+pub const RuntimeDeploymentWitness = struct { root: nix_runtime.Root, declaration: nix_runtime.File };
 pub const RuntimeChannel = enum { release, development };
 pub const RuntimeTarget = enum { x86_64_linux };
-pub const RuntimeLaunchProfile = enum { linux_explicit_bundled_loader_v1 };
+pub const RuntimeLaunchProfile = enum { linux_explicit_bundled_loader_v1, linux_nix_direct_main_v1 };
+pub const RuntimeAcquisitionContract = enum { unsupported, omux_native_source_acquire_v1 };
 pub const RuntimeRole = struct { sha256: [32]u8, bytes: u64 };
 pub const RuntimeInstallation = struct {
     transaction: [32]u8,
@@ -185,6 +194,7 @@ const RuntimeSelectionVerified = struct {
     record: RuntimeSelectionRecord,
     digest: [32]u8,
     context_digest: [32]u8,
+    parsed: ?std.json.Parsed(RuntimeSelectionRecord) = null,
 };
 
 /// Only authenticated retained evidence can construct this carrier. Selection
@@ -192,8 +202,39 @@ const RuntimeSelectionVerified = struct {
 /// attribution, attachment permission or continuity capability. In particular,
 /// the bundled loader is distinct from the backend and /proc/PID/exe is unused.
 pub const VerifiedRuntimeSelection = opaque {
+    pub fn acquisitionContract(self: *const VerifiedRuntimeSelection) RuntimeAcquisitionContract {
+        const retained: *const RuntimeSelectionVerified = @ptrCast(@alignCast(self));
+        return retained.record.acquisition_contract;
+    }
+    pub fn launchProfile(self: *const VerifiedRuntimeSelection) RuntimeLaunchProfile {
+        const retained: *const RuntimeSelectionVerified = @ptrCast(@alignCast(self));
+        return retained.record.launch_profile;
+    }
+    pub fn recheckAndOpenRoles(self: *const VerifiedRuntimeSelection, io: std.Io, allocator: std.mem.Allocator, options: Options, expected: RuntimeSelectionExpectation) !OwnedRuntimeRoles {
+        try self.recheck(io, allocator, options, expected);
+        const retained: *const RuntimeSelectionVerified = @ptrCast(@alignCast(self));
+        const budget = Budget.from(io, options);
+        const backend = try openRuntimeRole(budget, expected.directory, retained.record.installation, runtime_role_paths[1]);
+        errdefer close(backend);
+        const loader = try openRuntimeRole(budget, expected.directory, retained.record.installation, runtime_role_paths[2]);
+        errdefer close(loader);
+        // Reopening by name may race the preceding hash. Bind the returned FDs
+        // to the same currently named identities across the final full recheck.
+        const backend_status = try statFile(backend);
+        const loader_status = try statFile(loader);
+        try self.recheck(io, allocator, options, expected);
+        const backend_named = try openRuntimeRole(budget, expected.directory, retained.record.installation, runtime_role_paths[1]);
+        defer close(backend_named);
+        const loader_named = try openRuntimeRole(budget, expected.directory, retained.record.installation, runtime_role_paths[2]);
+        defer close(loader_named);
+        if (!std.meta.eql(backend_status, try statFile(backend_named)) or !std.meta.eql(loader_status, try statFile(loader_named)) or
+            !std.meta.eql(backend_status, try statFile(backend)) or !std.meta.eql(loader_status, try statFile(loader))) return error.RuntimeSelectionDrift;
+        try budget.check();
+        return .{ .backend = backend, .loader = loader };
+    }
     pub fn deinit(self: *VerifiedRuntimeSelection, allocator: std.mem.Allocator) void {
         const retained: *RuntimeSelectionVerified = @ptrCast(@alignCast(self));
+        if (retained.parsed) |parsed| parsed.deinit();
         allocator.destroy(retained);
     }
 
@@ -206,6 +247,34 @@ pub const VerifiedRuntimeSelection = opaque {
         try validateRuntimeInstallation(io, allocator, options, expected, retained.record);
     }
 };
+
+/// Internal owned descriptors; never deserialize or expose through control.
+pub const OwnedRuntimeRoles = struct {
+    backend: c.fd_t,
+    loader: c.fd_t,
+    pub fn deinit(self: *OwnedRuntimeRoles) void {
+        close(self.backend);
+        close(self.loader);
+        self.* = undefined;
+    }
+};
+
+/// Encoding is not selection admission. Only the private qualified producer
+/// writer may prepare this evidence; the actor independently commits its digest
+/// before verifyRetainedRuntimeSelection can admit it.
+pub fn encodeRuntimeSelection(io: std.Io, allocator: std.mem.Allocator, options: Options, expected: RuntimeSelectionExpectation, record: RuntimeSelectionRecord) ![]u8 {
+    try validateRuntimeInstallation(io, allocator, options, expected, record);
+    const plaintext = try std.json.Stringify.valueAlloc(allocator, record, .{});
+    defer allocator.free(plaintext);
+    if (plaintext.len == 0 or plaintext.len > runtime_selection_maximum) return error.InvalidRuntimeSelection;
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(plaintext, &digest, .{});
+    if (!std.crypto.timing_safe.eql([32]u8, digest, expected.record_sha256)) return error.RuntimeSelectionDrift;
+    const evidence = try envelope.seal(io, allocator, options.key, try runtimeSelectionContext(options, expected), plaintext);
+    errdefer allocator.free(evidence);
+    try validateRuntimeInstallation(io, allocator, options, expected, record);
+    return evidence;
+}
 
 fn runtimeSelectionContext(options: Options, expected: RuntimeSelectionExpectation) !envelope.Context {
     if (options.adapter != .codex) return error.UnsupportedAdapter;
@@ -250,12 +319,12 @@ pub fn verifyRetainedRuntimeSelection(io: std.Io, allocator: std.mem.Allocator, 
     var digest: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(plaintext.bytes, &digest, .{});
     if (!std.crypto.timing_safe.eql([32]u8, digest, expected.record_sha256)) return error.RuntimeSelectionDrift;
-    const parsed = try std.json.parseFromSlice(RuntimeSelectionRecord, allocator, plaintext.bytes, .{ .duplicate_field_behavior = .@"error", .ignore_unknown_fields = false });
-    defer parsed.deinit();
+    const parsed = try std.json.parseFromSlice(RuntimeSelectionRecord, allocator, plaintext.bytes, .{ .duplicate_field_behavior = .@"error", .ignore_unknown_fields = false, .allocate = .alloc_always });
+    errdefer parsed.deinit();
     try validateRuntimeInstallation(io, allocator, options, expected, parsed.value);
     const retained = try allocator.create(RuntimeSelectionVerified);
     errdefer allocator.destroy(retained);
-    retained.* = .{ .record = parsed.value, .digest = digest, .context_digest = try runtimeSelectionContextDigest(allocator, options, expected) };
+    retained.* = .{ .record = parsed.value, .digest = digest, .context_digest = try runtimeSelectionContextDigest(allocator, options, expected), .parsed = parsed };
     return @ptrCast(retained);
 }
 
@@ -273,7 +342,7 @@ fn openRuntimeRole(budget: Budget, directory: c.fd_t, installation: RuntimeInsta
         try budget.check();
         try runtimeDirectory(try statFile(parent), installation.uid, installation.gid);
         var name: [64:0]u8 = @splat(0);
-        if (part.len == 0 or part.len >= name.len) return error.InvalidRuntimeSelection;
+        if (part.len == 0 or part.len >= name.len or std.mem.eql(u8, part, ".") or std.mem.eql(u8, part, "..")) return error.InvalidRuntimeSelection;
         @memcpy(name[0..part.len], part);
         if (parts.peek() != null) {
             const next = c.openat(parent, &name, .{ .DIRECTORY = true, .NOFOLLOW = true, .CLOEXEC = true });
@@ -327,11 +396,19 @@ fn validateRuntimeInstallation(io: std.Io, allocator: std.mem.Allocator, options
     try budget.check();
     try requireNativeCustody(options, null);
     if (options.adapter != .codex) return error.UnsupportedAdapter;
-    if (record.schema_version != 1) return error.InvalidRuntimeSelection;
     if (record.channel != expected.channel or record.target != expected.target) return error.RuntimeSelectionDrift;
     if (builtin.os.tag != .linux or builtin.cpu.arch != .x86_64) return error.UnsupportedRuntimeSelection;
     switch (record.launch_profile) {
-        .linux_explicit_bundled_loader_v1 => {},
+        .linux_explicit_bundled_loader_v1 => if (record.schema_version != 1 or record.nix_closure != null or record.acquisition_contract != .unsupported or record.deployment != null) return error.InvalidRuntimeSelection,
+        .linux_nix_direct_main_v1 => {
+            if (record.schema_version != 2) return error.InvalidRuntimeSelection;
+            try nix_runtime.recheck(io, allocator, options.deadline, record.nix_closure orelse return error.InvalidRuntimeSelection);
+            // Evaluation-only selections retain their real material witness
+            // while keeping acquisition unsupported. Receipt presence never
+            // upgrades that contract; the genuine constructor owns the join.
+            const deployment = record.deployment orelse return error.InvalidRuntimeSelection;
+            try runtime_deployment.recheckWitness(io, allocator, options.deadline orelse return error.InvalidDeadline, deployment.root, deployment.declaration);
+        },
     }
     if (std.mem.allEqual(u8, &record.upstream_commit, '0')) return error.InvalidRuntimeSelection;
     for (record.upstream_commit) |byte| if (!std.ascii.isDigit(byte) and !(byte >= 'a' and byte <= 'f')) return error.InvalidRuntimeSelection;
@@ -354,10 +431,84 @@ fn validateRuntimeInstallation(io: std.Io, allocator: std.mem.Allocator, options
     const before = try statFile(expected.directory);
     try runtimeDirectory(before, installation.uid, installation.gid);
     if (before.dev != installation.directory_device or before.ino != installation.directory_inode) return error.RuntimeSelectionDrift;
+    if (record.installed_manifest_status) |manifest_status| {
+        try recheckInstalledManifest(budget, allocator, expected.directory, record, manifest_status);
+    } else if (record.launch_profile == .linux_nix_direct_main_v1) return error.InvalidRuntimeSelection;
     for (runtime_role_paths, [_]RuntimeRole{ record.launcher, record.backend, record.loader }, runtime_role_limits) |path, role, limit| try validateRuntimeRole(budget, expected.directory, installation, path, role, limit);
     if (!std.meta.eql(before, try statFile(expected.directory))) return error.RuntimeSelectionDrift;
     const after_witness = (try registryWitness(io, allocator, options)) orelse return error.NativeCustodyPending;
     if (!std.meta.eql(witness, after_witness)) return error.RuntimeSelectionDrift;
+    try budget.check();
+}
+
+fn recheckInstalledManifest(budget: Budget, allocator: std.mem.Allocator, directory: c.fd_t, record: RuntimeSelectionRecord, expected_status: metadata.Metadata) !void {
+    const fd = try openRuntimeRole(budget, directory, record.installation, "runtime-manifest.json");
+    defer close(fd);
+    const before = try statFile(fd);
+    const maximum_manifest: usize = if (record.launch_profile == .linux_nix_direct_main_v1) 64 * 1024 else 16 * 1024 * 1024;
+    if (!std.meta.eql(before, expected_status) or before.size <= 0 or before.size > @as(i64, @intCast(maximum_manifest)) or
+        before.mode & c.S.IFMT != c.S.IFREG or before.mode & 0o7777 != 0o644 or before.nlink != 1) return error.RuntimeSelectionDrift;
+    const bytes = try allocator.alloc(u8, @intCast(before.size));
+    defer allocator.free(bytes);
+    var offset: usize = 0;
+    while (offset < bytes.len) {
+        try budget.check();
+        const count = c.pread(fd, bytes[offset..].ptr, @min(bytes.len - offset, 64 * 1024), @intCast(offset));
+        if (count < 0 and c.errno(count) == .INTR) continue;
+        if (count <= 0) return error.RuntimeSelectionDrift;
+        offset += @intCast(count);
+    }
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(bytes, &digest, .{});
+    if (!std.meta.eql(digest, record.manifest_sha256) or !std.meta.eql(before, try statFile(fd))) return error.RuntimeSelectionDrift;
+    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, bytes, .{ .duplicate_field_behavior = .@"error", .ignore_unknown_fields = false, .max_value_len = if (record.launch_profile == .linux_nix_direct_main_v1) 4096 else 16 * 1024 * 1024 });
+    defer parsed.deinit();
+    if (parsed.value != .object) return error.InvalidRuntimeSelection;
+    const files = parsed.value.object.get("files") orelse return error.InvalidRuntimeSelection;
+    if (files != .object or files.object.count() < 4 or files.object.count() > 4096) return error.InvalidRuntimeSelection;
+    var rows = files.object.iterator();
+    var total: u64 = 0;
+    while (rows.next()) |entry| {
+        try budget.check();
+        const path = entry.key_ptr.*;
+        if ((!std.mem.eql(u8, path, "bin/codex") and !std.mem.startsWith(u8, path, "lib/codex/")) or path.len > 4096) return error.InvalidRuntimeSelection;
+        const row = entry.value_ptr.*;
+        if (row != .object or row.object.count() != 3) return error.InvalidRuntimeSelection;
+        const sha = row.object.get("sha256") orelse return error.InvalidRuntimeSelection;
+        const size = row.object.get("bytes") orelse return error.InvalidRuntimeSelection;
+        const mode = row.object.get("mode") orelse return error.InvalidRuntimeSelection;
+        if (sha != .string or sha.string.len != 64 or size != .integer or size.integer <= 0 or mode != .integer or (mode.integer != 0o644 and mode.integer != 0o755)) return error.InvalidRuntimeSelection;
+        var hash: [32]u8 = undefined;
+        _ = std.fmt.hexToBytes(&hash, sha.string) catch return error.InvalidRuntimeSelection;
+        const count: u64 = @intCast(size.integer);
+        total = try std.math.add(u64, total, count);
+        if (total > 512 * 1024 * 1024) return error.InvalidRuntimeSelection;
+        const name = try allocator.dupeSentinel(u8, path, 0);
+        defer allocator.free(name);
+        const member = try openRuntimeRole(budget, directory, record.installation, name);
+        defer close(member);
+        const status = try statFile(member);
+        if (status.uid != record.installation.uid or status.gid != record.installation.gid or status.mode & c.S.IFMT != c.S.IFREG or status.mode & 0o7777 != @as(u32, @intCast(mode.integer)) or status.nlink != 1 or status.size < 0 or @as(u64, @intCast(status.size)) != count) return error.RuntimeSelectionDrift;
+        var hasher = std.crypto.hash.sha2.Sha256.init(.{});
+        var buffer: [64 * 1024]u8 = undefined;
+        var cursor: u64 = 0;
+        while (cursor < count) {
+            try budget.check();
+            const read = c.pread(member, &buffer, @min(buffer.len, count - cursor), @intCast(cursor));
+            if (read < 0 and c.errno(read) == .INTR) continue;
+            if (read <= 0) return error.RuntimeSelectionDrift;
+            hasher.update(buffer[0..@intCast(read)]);
+            cursor += @intCast(read);
+        }
+        var actual: [32]u8 = undefined;
+        hasher.final(&actual);
+        const named = try openRuntimeRole(budget, directory, record.installation, name);
+        defer close(named);
+        if (!std.meta.eql(actual, hash) or !std.meta.eql(status, try statFile(member)) or !std.meta.eql(status, try statFile(named))) return error.RuntimeSelectionDrift;
+    }
+    const named_manifest = try openRuntimeRole(budget, directory, record.installation, "runtime-manifest.json");
+    defer close(named_manifest);
+    if (!std.meta.eql(before, try statFile(fd)) or !std.meta.eql(before, try statFile(named_manifest))) return error.RuntimeSelectionDrift;
     try budget.check();
 }
 
@@ -519,6 +670,14 @@ fn readConfig(allocator: std.mem.Allocator, path: []const u8, create_parent: boo
 }
 
 fn readConfigWithBudget(allocator: std.mem.Allocator, path: []const u8, create_parent: bool, budget: ?Budget) !Snapshot {
+    return readConfigWithBudgetAndCustody(allocator, path, create_parent, false, budget);
+}
+
+fn readAdapterConfigWithBudget(allocator: std.mem.Allocator, adapter: Adapter, path: []const u8, create_parent: bool, budget: ?Budget) !Snapshot {
+    return readConfigWithBudgetAndCustody(allocator, path, create_parent, adapter == .claude, budget);
+}
+
+fn readConfigWithBudgetAndCustody(allocator: std.mem.Allocator, path: []const u8, create_parent: bool, private: bool, budget: ?Budget) !Snapshot {
     const parent = openParentWithBudget(allocator, path, create_parent, budget) catch |err| switch (err) {
         error.ParentMissing => return .{ .bytes = try allocator.alloc(u8, 0) },
         else => return err,
@@ -526,7 +685,7 @@ fn readConfigWithBudget(allocator: std.mem.Allocator, path: []const u8, create_p
     defer close(parent);
     const name = try allocator.dupeSentinel(u8, std.fs.path.basename(path), 0);
     defer allocator.free(name);
-    return readAtWithBudget(allocator, parent, name, false, maximum_config, budget);
+    return readAtWithBudget(allocator, parent, name, private, maximum_config, budget);
 }
 
 fn chooseConfig(allocator: std.mem.Allocator, options: Options) ![]u8 {
@@ -553,6 +712,7 @@ fn chooseConfigWithBudget(allocator: std.mem.Allocator, options: Options, budget
             }
             return std.fmt.allocPrint(allocator, "{s}/.codex/config.toml", .{options.home});
         },
+        .claude => return std.fmt.allocPrint(allocator, "{s}/.claude/settings.json", .{options.home}),
         .git => {
             const conventional = try std.fmt.allocPrint(allocator, "{s}/.gitconfig", .{options.home});
             errdefer allocator.free(conventional);
@@ -819,13 +979,13 @@ fn revokeCapabilityWithBudget(allocator: std.mem.Allocator, directory: c.fd_t, o
     }
 }
 
-fn cleanTemporary(allocator: std.mem.Allocator, record: Record, budget: ?Budget) !void {
+fn cleanTemporary(allocator: std.mem.Allocator, adapter: Adapter, record: Record, budget: ?Budget) !void {
     try checkBudget(budget);
     const parent = try openParentWithBudget(allocator, record.config_path, false, budget);
     defer close(parent);
     const name = try temporaryName(allocator, std.fs.path.basename(record.config_path), record.transaction);
     defer allocator.free(name);
-    const current = try readAtWithBudget(allocator, parent, name, false, maximum_config, budget);
+    const current = try readAtWithBudget(allocator, parent, name, adapter == .claude, maximum_config, budget);
     defer current.deinit(allocator);
     if (current.existed) {
         try checkBudget(budget);
@@ -839,21 +999,23 @@ fn cleanTemporary(allocator: std.mem.Allocator, record: Record, budget: ?Budget)
 /// A noncooperating editor can race the final comparison and rename. Retained
 /// encrypted before/after states support inspection and conflict recovery.
 fn applyConfig(allocator: std.mem.Allocator, record: Record) !void {
-    return applyConfigWithBudget(allocator, record, null);
+    return applyConfigWithBudget(allocator, .git, record, null);
 }
 
-fn applyConfigWithBudget(allocator: std.mem.Allocator, record: Record, budget: ?Budget) !void {
+fn applyConfigWithBudget(allocator: std.mem.Allocator, adapter: Adapter, record: Record, budget: ?Budget) !void {
     try checkBudget(budget);
+    const private = adapter == .claude;
+    if (private and record.after_existed and record.after_mode != 0o600) return error.UnsafePrivatePath;
     const parent = try openParentWithBudget(allocator, record.config_path, true, budget);
     defer close(parent);
     const name = try allocator.dupeSentinel(u8, std.fs.path.basename(record.config_path), 0);
     defer allocator.free(name);
-    const current = try readAtWithBudget(allocator, parent, name, false, maximum_config, budget);
+    const current = try readAtWithBudget(allocator, parent, name, private, maximum_config, budget);
     defer current.deinit(allocator);
     if (current.matches(record.after_existed, record.after_mode, record.after)) return;
     if (!current.matches(record.before_existed, record.before_mode, record.before)) return error.IntegrationConflict;
     if (!record.after_existed) {
-        const check = try readAtWithBudget(allocator, parent, name, false, maximum_config, budget);
+        const check = try readAtWithBudget(allocator, parent, name, private, maximum_config, budget);
         defer check.deinit(allocator);
         if (!check.matches(record.before_existed, record.before_mode, record.before) or check.gid != current.gid) return error.IntegrationConflict;
         try checkBudget(budget);
@@ -874,7 +1036,7 @@ fn applyConfigWithBudget(allocator: std.mem.Allocator, record: Record, budget: ?
             close(previous);
             return err;
         };
-        validateFile(status, false) catch |err| {
+        validateFile(status, private) catch |err| {
             close(previous);
             return err;
         };
@@ -901,13 +1063,13 @@ fn applyConfigWithBudget(allocator: std.mem.Allocator, record: Record, budget: ?
     }
     if (fd < 0) return error.ConfigWriteFailed;
     defer close(fd);
-    try validateFile(try statFile(fd), false);
+    try validateFile(try statFile(fd), private);
     try checkBudget(budget);
     if (c.ftruncate(fd, 0) != 0 or c.fchmod(fd, 0o600) != 0) return error.ConfigWriteFailed;
     try writeAllWithBudget(fd, record.after, budget);
     try checkBudget(budget);
     if (c.fsync(fd) != 0) return error.ConfigSyncFailed;
-    const check = try readAtWithBudget(allocator, parent, name, false, maximum_config, budget);
+    const check = try readAtWithBudget(allocator, parent, name, private, maximum_config, budget);
     defer check.deinit(allocator);
     if (!check.matches(record.before_existed, record.before_mode, record.before) or check.gid != current.gid) return error.IntegrationConflict;
     try checkBudget(budget);
@@ -918,6 +1080,38 @@ fn applyConfigWithBudget(allocator: std.mem.Allocator, record: Record, budget: ?
     try checkBudget(budget);
     if (c.renameat(parent, temporary.ptr, parent, name.ptr) != 0) return error.ConfigWriteFailed;
     if (c.fsync(parent) != 0) return error.ConfigSyncFailed;
+}
+
+fn validatePendingTemporary(allocator: std.mem.Allocator, record: Record, budget: ?Budget) !void {
+    const parent = try openParentWithBudget(allocator, record.config_path, true, budget);
+    defer close(parent);
+    const name = try temporaryName(allocator, std.fs.path.basename(record.config_path), record.transaction);
+    defer allocator.free(name);
+    const fd = c.openat(parent, name.ptr, .{ .NOFOLLOW = true, .CLOEXEC = true, .NONBLOCK = true });
+    if (fd < 0) {
+        if (c.errno(fd) == .NOENT) return;
+        return error.ConfigWriteFailed;
+    }
+    defer close(fd);
+    try validateFile(try statFile(fd), true);
+}
+
+fn capabilityExists(allocator: std.mem.Allocator, directory: c.fd_t, options: Options, budget: ?Budget) !bool {
+    const name = try capabilityName(allocator, options);
+    defer allocator.free(name);
+    const current = try readAtWithBudget(allocator, directory, name, true, 64, budget);
+    defer current.deinit(allocator);
+    return current.existed;
+}
+
+fn applyPendingInstall(io: std.Io, allocator: std.mem.Allocator, directory: c.fd_t, options: Options, record: Record, budget: ?Budget) !void {
+    try validatePendingTemporary(allocator, record, budget);
+    const existed = try capabilityExists(allocator, directory, options, budget);
+    try ensureCapability(io, allocator, directory, options, record.capability);
+    applyConfigWithBudget(allocator, .claude, record, budget) catch |err| {
+        if (!existed) try revokeCapabilityWithBudget(allocator, directory, options, record.capability, budget);
+        return err;
+    };
 }
 
 fn complete(io: std.Io, allocator: std.mem.Allocator, directory: c.fd_t, options: Options, record: Record) !Recovery {
@@ -964,7 +1158,8 @@ fn completeWithNativeCustody(io: std.Io, allocator: std.mem.Allocator, directory
     const budget = Budget.from(io, options);
     try budget.check();
     if (enforce_native_custody) try requireNativeRecordCustody(options, record);
-    const current = try readConfigWithBudget(allocator, record.config_path, false, budget);
+    if (options.adapter == .claude and record.after_existed and record.after_mode != 0o600) return error.UnsafePrivatePath;
+    const current = try readAdapterConfigWithBudget(allocator, options.adapter, record.config_path, false, budget);
     defer current.deinit(allocator);
     if (!current.matches(record.before_existed, record.before_mode, record.before) and !current.matches(record.after_existed, record.after_mode, record.after)) return .conflict;
     var final = record;
@@ -972,8 +1167,12 @@ fn completeWithNativeCustody(io: std.Io, allocator: std.mem.Allocator, directory
         .pending_install => {
             if (enforce_native_custody) try requireNativeCustody(options, .install);
             if (!std.crypto.timing_safe.eql([64]u8, record.capability, options.capability)) return .conflict;
-            try ensureCapability(io, allocator, directory, options, record.capability);
-            try applyConfigWithBudget(allocator, record, budget);
+            if (options.adapter == .claude) {
+                try applyPendingInstall(io, allocator, directory, options, record, budget);
+            } else {
+                try ensureCapability(io, allocator, directory, options, record.capability);
+                try applyConfigWithBudget(allocator, options.adapter, record, budget);
+            }
             final.phase = .installed;
         },
         .pending_remove => {
@@ -983,7 +1182,7 @@ fn completeWithNativeCustody(io: std.Io, allocator: std.mem.Allocator, directory
             // changing configuration, rather than discovering the conflict only
             // when revoking the current generation's capability afterward.
             if (!std.crypto.timing_safe.eql([64]u8, record.capability, options.capability)) return .conflict;
-            try applyConfigWithBudget(allocator, record, budget);
+            try applyConfigWithBudget(allocator, options.adapter, record, budget);
             try revokeCapabilityWithBudget(allocator, directory, options, record.capability, budget);
             final.phase = .removed;
             final.original = "";
@@ -992,7 +1191,7 @@ fn completeWithNativeCustody(io: std.Io, allocator: std.mem.Allocator, directory
         .installed => return .installed,
         .removed => return .removed,
     }
-    try cleanTemporary(allocator, record, budget);
+    try cleanTemporary(allocator, options.adapter, record, budget);
     final.before = "";
     final.after = "";
     try save(io, allocator, directory, options, final);
@@ -1001,12 +1200,13 @@ fn completeWithNativeCustody(io: std.Io, allocator: std.mem.Allocator, directory
 
 fn verifyInstalled(allocator: std.mem.Allocator, options: Options, record: Record, budget: ?Budget) !void {
     try checkBudget(budget);
-    const current = try readConfigWithBudget(allocator, record.config_path, false, budget);
+    const current = try readAdapterConfigWithBudget(allocator, options.adapter, record.config_path, false, budget);
     defer current.deinit(allocator);
     if (!current.existed) return error.IntegrationConflict;
     const removed = switch (options.adapter) {
         .git => try git.removeConfig(allocator, current.bytes, record.installed, record.original),
         .codex => try codex.removeConfig(allocator, current.bytes, record.installed, record.original),
+        .claude => try claude.removeConfig(allocator, current.bytes, record.installed, record.original),
     };
     defer {
         std.crypto.secureZero(u8, removed);
@@ -1150,6 +1350,14 @@ pub fn preflightResult(io: std.Io, allocator: std.mem.Allocator, options: Option
     try checkCompletion(allocator, options.adapter, operation, config_path);
 }
 
+fn installClaude(allocator: std.mem.Allocator, original: []const u8, options: Options) ![]u8 {
+    const endpoint = if (options.claude_endpoint) |value| try allocator.dupe(u8, value) else try paths.claudeEndpoint(allocator, options.state_dir);
+    defer allocator.free(endpoint);
+    const edit = try claude.installLoopback(allocator, original, endpoint, &options.capability, options.claude_activation);
+    edit.backup.deinit(allocator);
+    return edit.content;
+}
+
 pub fn install(io: std.Io, allocator: std.mem.Allocator, requested_options: Options) !Outcome {
     const budget = Budget.from(io, requested_options);
     try budget.check();
@@ -1194,13 +1402,14 @@ pub fn install(io: std.Io, allocator: std.mem.Allocator, requested_options: Opti
     const config_path = try chooseConfigWithBudget(allocator, options, budget);
     defer allocator.free(config_path);
     try checkCompletion(allocator, options.adapter, .install, config_path);
-    const before = try readConfigWithBudget(allocator, config_path, false, budget);
+    const before = try readAdapterConfigWithBudget(allocator, options.adapter, config_path, false, budget);
     defer before.deinit(allocator);
     const capability_path = try std.fmt.allocPrint(allocator, "{s}/integrations/{s}.capability", .{ options.state_dir, @tagName(options.adapter) });
     defer allocator.free(capability_path);
     const installed = switch (options.adapter) {
         .git => try git.installConfig(allocator, before.bytes, "omux"),
         .codex => try codex.installConfig(allocator, before.bytes, .{ .broker_socket = options.broker_socket, .capability_path = capability_path }),
+        .claude => try installClaude(allocator, before.bytes, options),
     };
     defer {
         std.crypto.secureZero(u8, installed);
@@ -1248,11 +1457,12 @@ pub fn remove(io: std.Io, allocator: std.mem.Allocator, options: Options) !Outco
         },
         .installed => {},
     }
-    const before = try readConfigWithBudget(allocator, loaded.record.config_path, false, budget);
+    const before = try readAdapterConfigWithBudget(allocator, options.adapter, loaded.record.config_path, false, budget);
     defer before.deinit(allocator);
     const restored = switch (options.adapter) {
         .git => try git.removeConfig(allocator, before.bytes, loaded.record.installed, loaded.record.original),
         .codex => try codex.removeConfig(allocator, before.bytes, loaded.record.installed, loaded.record.original),
+        .claude => try claude.removeConfig(allocator, before.bytes, loaded.record.installed, loaded.record.original),
     };
     defer {
         std.crypto.secureZero(u8, restored);
@@ -1292,13 +1502,14 @@ pub const LegacyCustodyForTest = if (builtin.is_test) struct {
             existing.deinit(allocator);
             return error.FixtureCustodyAlreadyPresent;
         }
-        const before = try readConfigWithBudget(allocator, config_path, false, budget);
+        const before = try readAdapterConfigWithBudget(allocator, options.adapter, config_path, false, budget);
         defer before.deinit(allocator);
         const capability_path = try std.fmt.allocPrint(allocator, "{s}/integrations/{s}.capability", .{ options.state_dir, @tagName(options.adapter) });
         defer allocator.free(capability_path);
         const installed = switch (options.adapter) {
             .git => try git.installConfig(allocator, before.bytes, "omux"),
             .codex => try codex.installConfig(allocator, before.bytes, .{ .broker_socket = options.broker_socket, .capability_path = capability_path }),
+            .claude => try installClaude(allocator, before.bytes, options),
         };
         defer {
             std.crypto.secureZero(u8, installed);
@@ -1324,6 +1535,7 @@ pub const LegacyCustodyForTest = if (builtin.is_test) struct {
         const restored = switch (options.adapter) {
             .git => try git.removeConfig(allocator, before.bytes, loaded.record.installed, loaded.record.original),
             .codex => try codex.removeConfig(allocator, before.bytes, loaded.record.installed, loaded.record.original),
+            .claude => try claude.removeConfig(allocator, before.bytes, loaded.record.installed, loaded.record.original),
         };
         defer {
             std.crypto.secureZero(u8, restored);
@@ -1644,6 +1856,218 @@ test "native config installation preserves permissions, encrypts backups and rem
     try std.testing.expectEqualStrings(original ++ "[core]\n editor = fixture-editor\n", restored.bytes);
     try std.testing.expectEqual(@as(c.mode_t, 0o640), restored.mode);
     try std.testing.expectError(error.AdapterNotInstalled, paths.readCapability(allocator, fixture.options.state_dir, "git"));
+}
+
+test "Claude settings require 0600 before configuration capability or listener activation" {
+    var fixture = try Fixture.init();
+    defer fixture.deinit();
+    const allocator = std.testing.allocator;
+    var options = fixture.options;
+    options.adapter = .claude;
+    options.claude_activation = .{
+        .authenticated_proxy_available = true,
+        .scoped_credentials_available = true,
+        .native_renewal_retired = true,
+        .safe_preacceptance_handoff = true,
+    };
+    const config = try chooseConfig(allocator, options);
+    defer allocator.free(config);
+    const original = "{\"theme\":\"dark\",\"env\":{\"KEEP\":\"yes\"}}";
+    try fixture.write(config, original, 0o644);
+    try std.testing.expectError(error.UnsafePrivatePath, install(std.testing.io, allocator, options));
+    const refused = try readConfig(allocator, config, false);
+    defer refused.deinit(allocator);
+    try std.testing.expectEqualStrings(original, refused.bytes);
+    try std.testing.expectEqual(@as(c.mode_t, 0o644), refused.mode);
+    try std.testing.expectError(error.AdapterNotInstalled, paths.readCapability(allocator, options.state_dir, "claude"));
+
+    // Only the operator's explicit mode repair admits the reversible install.
+    try fixture.write(config, original, 0o600);
+    const installed = try install(std.testing.io, allocator, options);
+    defer installed.deinit(allocator);
+    const after = try readConfig(allocator, config, false);
+    defer after.deinit(allocator);
+    try std.testing.expectEqual(@as(c.mode_t, 0o600), after.mode);
+    try std.testing.expect(std.mem.indexOf(u8, after.bytes, "KEEP") != null);
+    const capability = try paths.readCapability(allocator, options.state_dir, "claude");
+    defer {
+        std.crypto.secureZero(u8, capability);
+        allocator.free(capability);
+    }
+
+    try fixture.write(config, after.bytes, 0o644);
+    try std.testing.expectError(error.UnsafePrivatePath, recover(std.testing.io, allocator, options));
+    try std.testing.expectError(error.UnsafePrivatePath, remove(std.testing.io, allocator, options));
+    const widened = try readConfig(allocator, config, false);
+    defer widened.deinit(allocator);
+    try std.testing.expectEqualStrings(after.bytes, widened.bytes);
+    try std.testing.expectEqual(@as(c.mode_t, 0o644), widened.mode);
+    const retained = try paths.readCapability(allocator, options.state_dir, "claude");
+    defer {
+        std.crypto.secureZero(u8, retained);
+        allocator.free(retained);
+    }
+    try std.testing.expectEqualStrings(capability, retained);
+
+    try fixture.write(config, after.bytes, 0o600);
+    try std.testing.expectEqual(Recovery.installed, try recover(std.testing.io, allocator, options));
+    const removed = try remove(std.testing.io, allocator, options);
+    defer removed.deinit(allocator);
+    const restored = try readConfig(allocator, config, false);
+    defer restored.deinit(allocator);
+    try std.testing.expectEqual(@as(c.mode_t, 0o600), restored.mode);
+    try std.testing.expect(std.mem.indexOf(u8, restored.bytes, "KEEP") != null);
+    try std.testing.expect(std.mem.indexOf(u8, restored.bytes, "ANTHROPIC_AUTH_TOKEN") == null);
+    try std.testing.expectError(error.AdapterNotInstalled, paths.readCapability(allocator, options.state_dir, "claude"));
+}
+
+test "Claude broad mode recovery record cannot publish capability or alter settings" {
+    var fixture = try Fixture.init();
+    defer fixture.deinit();
+    const allocator = std.testing.allocator;
+    var options = fixture.options;
+    options.adapter = .claude;
+    const config = try chooseConfig(allocator, options);
+    defer allocator.free(config);
+    const original = "{\"env\":{\"KEEP\":\"yes\"}}";
+    try fixture.write(config, original, 0o600);
+    const edit = try claude.installLoopback(allocator, original, "http://127.0.0.1:7413", &options.capability, .{
+        .authenticated_proxy_available = true,
+        .scoped_credentials_available = true,
+        .native_renewal_retired = true,
+        .safe_preacceptance_handoff = true,
+    });
+    defer edit.deinit(allocator);
+    const record: Record = .{
+        .phase = .pending_install,
+        .original_existed = true,
+        .before_existed = true,
+        .after_existed = true,
+        .original_mode = 0o600,
+        .before_mode = 0o600,
+        .after_mode = 0o644,
+        .capability = options.capability,
+        .transaction = try transactionId(std.testing.io),
+        .config_path = config,
+        .original = original,
+        .installed = edit.content,
+        .before = original,
+        .after = edit.content,
+    };
+    const custody = try Custody.acquire(allocator, options);
+    try save(std.testing.io, allocator, custody.directory, options, record);
+    custody.deinit();
+    try std.testing.expectError(error.UnsafePrivatePath, recover(std.testing.io, allocator, options));
+    const current = try readConfig(allocator, config, false);
+    defer current.deinit(allocator);
+    try std.testing.expectEqualStrings(original, current.bytes);
+    try std.testing.expectEqual(@as(c.mode_t, 0o600), current.mode);
+    try std.testing.expectError(error.AdapterNotInstalled, paths.readCapability(allocator, options.state_dir, "claude"));
+}
+
+test "Claude broad existing temporary cannot publish capability or alter settings" {
+    var fixture = try Fixture.init();
+    defer fixture.deinit();
+    const allocator = std.testing.allocator;
+    var options = fixture.options;
+    options.adapter = .claude;
+    const config = try chooseConfig(allocator, options);
+    defer allocator.free(config);
+    const original = "{\"env\":{\"KEEP\":\"yes\"}}";
+    try fixture.write(config, original, 0o600);
+    const edit = try claude.installLoopback(allocator, original, "http://127.0.0.1:7413", &options.capability, .{
+        .authenticated_proxy_available = true,
+        .scoped_credentials_available = true,
+        .native_renewal_retired = true,
+        .safe_preacceptance_handoff = true,
+    });
+    defer edit.deinit(allocator);
+    const record: Record = .{
+        .phase = .pending_install,
+        .original_existed = true,
+        .before_existed = true,
+        .after_existed = true,
+        .original_mode = 0o600,
+        .before_mode = 0o600,
+        .after_mode = 0o600,
+        .capability = options.capability,
+        .transaction = try transactionId(std.testing.io),
+        .config_path = config,
+        .original = original,
+        .installed = edit.content,
+        .before = original,
+        .after = edit.content,
+    };
+    const temporary_name = try temporaryName(allocator, std.fs.path.basename(config), record.transaction);
+    defer allocator.free(temporary_name);
+    const temporary = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ std.fs.path.dirname(config).?, temporary_name });
+    defer allocator.free(temporary);
+    try fixture.write(temporary, edit.content, 0o644);
+    const custody = try Custody.acquire(allocator, options);
+    try save(std.testing.io, allocator, custody.directory, options, record);
+    custody.deinit();
+    try std.testing.expectError(error.UnsafePrivatePath, recover(std.testing.io, allocator, options));
+    const current = try readConfig(allocator, config, false);
+    defer current.deinit(allocator);
+    try std.testing.expectEqualStrings(original, current.bytes);
+    try std.testing.expectEqual(@as(c.mode_t, 0o600), current.mode);
+    try std.testing.expectError(error.AdapterNotInstalled, paths.readCapability(allocator, options.state_dir, "claude"));
+}
+
+test "Claude apply failure rolls back only newly published capability" {
+    for ([_]bool{ false, true }) |preexisting| {
+        var fixture = try Fixture.init();
+        defer fixture.deinit();
+        const allocator = std.testing.allocator;
+        var options = fixture.options;
+        options.adapter = .claude;
+        const config = try chooseConfig(allocator, options);
+        defer allocator.free(config);
+        const original = "{\"env\":{\"KEEP\":\"original\"}}";
+        const changed = "{\"env\":{\"KEEP\":\"changed\"}}";
+        const edit = try claude.installLoopback(allocator, original, "http://127.0.0.1:7413", &options.capability, .{
+            .authenticated_proxy_available = true,
+            .scoped_credentials_available = true,
+            .native_renewal_retired = true,
+            .safe_preacceptance_handoff = true,
+        });
+        defer edit.deinit(allocator);
+        try fixture.write(config, changed, 0o600);
+        const record: Record = .{
+            .phase = .pending_install,
+            .original_existed = true,
+            .before_existed = true,
+            .after_existed = true,
+            .original_mode = 0o600,
+            .before_mode = 0o600,
+            .after_mode = 0o600,
+            .capability = options.capability,
+            .transaction = try transactionId(std.testing.io),
+            .config_path = config,
+            .original = original,
+            .installed = edit.content,
+            .before = original,
+            .after = edit.content,
+        };
+        const custody = try Custody.acquire(allocator, options);
+        if (preexisting) try ensureCapability(std.testing.io, allocator, custody.directory, options, options.capability);
+        try std.testing.expectError(error.IntegrationConflict, applyPendingInstall(std.testing.io, allocator, custody.directory, options, record, null));
+        custody.deinit();
+        const current = try readConfig(allocator, config, false);
+        defer current.deinit(allocator);
+        try std.testing.expectEqualStrings(changed, current.bytes);
+        try std.testing.expectEqual(@as(c.mode_t, 0o600), current.mode);
+        if (preexisting) {
+            const retained = try paths.readCapability(allocator, options.state_dir, "claude");
+            defer {
+                std.crypto.secureZero(u8, retained);
+                allocator.free(retained);
+            }
+            try std.testing.expectEqualStrings(&options.capability, retained);
+        } else {
+            try std.testing.expectError(error.AdapterNotInstalled, paths.readCapability(allocator, options.state_dir, "claude"));
+        }
+    }
 }
 
 test "missing native config is deleted on removal and XDG existing configuration is honored" {
@@ -2014,4 +2438,58 @@ test "oversized retained remove completion preserves configuration capability an
     const after_capability = try readAt(allocator, custody.directory, "git.capability", true, 64);
     defer after_capability.deinit(allocator);
     try std.testing.expectEqualSlices(u8, before_capability.bytes, after_capability.bytes);
+}
+
+test "qualified runtime encoding authenticates actual retained roles and refuses actor digest drift" {
+    var fixture = try RuntimeSelectionFixture.init();
+    defer fixture.deinit();
+    const evidence = try encodeRuntimeSelection(std.testing.io, std.testing.allocator, fixture.fixture.options, fixture.expected, fixture.record);
+    defer std.testing.allocator.free(evidence);
+    const verified = try verifyRetainedRuntimeSelection(std.testing.io, std.testing.allocator, fixture.fixture.options, fixture.expected, evidence);
+    defer verified.deinit(std.testing.allocator);
+    var roles = try verified.recheckAndOpenRoles(std.testing.io, std.testing.allocator, fixture.fixture.options, fixture.expected);
+    defer roles.deinit();
+    try std.testing.expect((try statFile(roles.backend)).ino != (try statFile(roles.loader)).ino);
+    fixture.expected.record_sha256[0] ^= 1;
+    try std.testing.expectError(error.RuntimeSelectionDrift, encodeRuntimeSelection(std.testing.io, std.testing.allocator, fixture.fixture.options, fixture.expected, fixture.record));
+    try std.testing.expectError(error.RuntimeSelectionDrift, verified.recheckAndOpenRoles(std.testing.io, std.testing.allocator, fixture.fixture.options, fixture.expected));
+}
+
+test "qualified runtime encoding refuses expired original deadline before evidence" {
+    var fixture = try RuntimeSelectionFixture.init();
+    defer fixture.deinit();
+    fixture.fixture.options.deadline = .fromNow(std.testing.io, .{ .clock = .awake, .raw = .fromMilliseconds(-1) });
+    try std.testing.expectError(error.Timeout, encodeRuntimeSelection(std.testing.io, std.testing.allocator, fixture.fixture.options, fixture.expected, fixture.record));
+}
+
+test "authenticated installed manifest rechecks non-role library after retained evidence decode" {
+    var fixture = try RuntimeSelectionFixture.init();
+    defer fixture.deinit();
+    const allocator = std.testing.allocator;
+    const library = "lib/codex/lib/extra.so";
+    const contents = "first library";
+    const path = try std.fmt.allocPrint(allocator, "{s}/runtime/{s}", .{ fixture.fixture.base, library });
+    defer allocator.free(path);
+    try fixture.fixture.write(path, contents, 0o755);
+    var library_digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(contents, &library_digest, .{});
+    const manifest = try std.fmt.allocPrint(allocator, "{{\"files\":{{\"bin/codex\":{{\"sha256\":\"{s}\",\"bytes\":{d},\"mode\":493}},\"lib/codex/libexec/codex.bin\":{{\"sha256\":\"{s}\",\"bytes\":{d},\"mode\":493}},\"lib/codex/lib/ld-linux-x86-64.so.2\":{{\"sha256\":\"{s}\",\"bytes\":{d},\"mode\":493}},\"{s}\":{{\"sha256\":\"{s}\",\"bytes\":{d},\"mode\":493}}}}}}", .{ std.fmt.bytesToHex(fixture.record.launcher.sha256, .lower), fixture.record.launcher.bytes, std.fmt.bytesToHex(fixture.record.backend.sha256, .lower), fixture.record.backend.bytes, std.fmt.bytesToHex(fixture.record.loader.sha256, .lower), fixture.record.loader.bytes, library, std.fmt.bytesToHex(library_digest, .lower), contents.len });
+    defer allocator.free(manifest);
+    const manifest_path = try std.fmt.allocPrint(allocator, "{s}/runtime/runtime-manifest.json", .{fixture.fixture.base});
+    defer allocator.free(manifest_path);
+    try fixture.fixture.write(manifest_path, manifest, 0o644);
+    const fd = c.openat(fixture.directory, "runtime-manifest.json", .{ .NOFOLLOW = true, .CLOEXEC = true });
+    if (fd < 0) return error.FixtureSetupFailed;
+    defer close(fd);
+    fixture.record.installed_manifest_status = try statFile(fd);
+    std.crypto.hash.sha2.Sha256.hash(manifest, &fixture.record.manifest_sha256, .{});
+    const replacement_evidence = try fixture.sealRecord();
+    allocator.free(fixture.evidence);
+    fixture.evidence = replacement_evidence;
+    const verified = try fixture.verify();
+    defer verified.deinit(allocator);
+    var roles = try verified.recheckAndOpenRoles(std.testing.io, allocator, fixture.fixture.options, fixture.expected);
+    defer roles.deinit();
+    try fixture.fixture.write(path, "altered library", 0o755);
+    try std.testing.expectError(error.RuntimeSelectionDrift, verified.recheckAndOpenRoles(std.testing.io, allocator, fixture.fixture.options, fixture.expected));
 }

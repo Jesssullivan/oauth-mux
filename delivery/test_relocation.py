@@ -195,6 +195,7 @@ class RelocationTest(unittest.TestCase):
             native_request = {
                 "version": 1, "id": "request1", "method": "browser.connect",
                 "params": {"sourceId": "fixture-source", "adapter": "github", "origin": "https://github.com",
+                           "context": {"storeId": "fixture-source"},
                            "provenance": {"browser": "chromium", "extensionId": "a" * 32, "channel": "release"}},
             }
             native_errors = tempfile.TemporaryFile(dir=root)

@@ -47,8 +47,8 @@ api.permissions.onAdded.addListener(() => {
 // A failed revocation retains metadata, and a later worker startup retries it.
 // A failed revoked-context cleanup must not suppress still-authorized contexts.
 // The service skips pending-disconnect sources during valid-source reconciliation.
-function reconcileSources() {
-  service.reconcilePermissions().catch(showBridgeFailure)
-    .then(() => service.reconcileSources()).catch(showBridgeFailure);
+async function reconcileSources() {
+  try { await service.reconcilePermissions(); } catch (error) { showBridgeFailure(error); }
+  try { await service.reconcileSources(); } catch (error) { showBridgeFailure(error); }
 }
 reconcileSources();

@@ -10,9 +10,10 @@ pub const maximum_capacity = 4096;
 pub const maximum_snapshot_bytes = 4 * 1024 * 1024;
 const snapshot_overhead = 32;
 const record_overhead = 256;
-// Covers both report acknowledgments, state, handle, sequence and expiry at
-// their maximum encoded widths. Account strings are counted separately.
-const attempt_overhead = 512;
+// Covers both report acknowledgments, state, handle, sequence, expiry and
+// optional generation heads at their maximum encoded widths. Account strings
+// are counted separately.
+const attempt_overhead = 576;
 const maximum_account_json_bytes = 4096 * 6 + 2;
 pub const Key = struct { application: []const u8, session_id: []const u8, request_id: []const u8 };
 pub const Intent = struct {
@@ -35,11 +36,18 @@ pub const Attempt = struct {
     lease_handle: []const u8,
     account_id: []const u8,
     expires_at: i64,
+    grant_generation: ?u64 = null,
+    route_generation: ?u64 = null,
     issued_sequence: u64 = 0,
     state: Status = .issued,
     /// Retain every event acknowledgment: accepted may be retried after completed.
     accepted_report: ?Report = null,
     terminal_report: ?Report = null,
+};
+pub const GenerationHead = struct {
+    account_id: []const u8,
+    grant_generation: u64,
+    route_generation: u64,
 };
 pub const Record = struct { intent: Intent, first: Attempt, alternate: ?Attempt = null };
 pub const Snapshot = struct { records: []const Record = &.{} };
@@ -172,6 +180,47 @@ pub const Ledger = struct {
         }
         return if (latest) |held| held.lease_handle else null;
     }
+    pub fn hasBindingHistory(self: *const Ledger, application: []const u8, binding_id: []const u8) bool {
+        for (self.records.items) |item| {
+            if (eql(item.intent.key.application, application) and eql(item.intent.binding_id, binding_id)) return true;
+        }
+        return false;
+    }
+    /// Only the latest issued attempt can supply the current generation head.
+    /// Legacy or partial metadata returns null instead of borrowing an older head.
+    pub fn generationHeadForBinding(self: *const Ledger, application: []const u8, binding_id: []const u8) ?GenerationHead {
+        const handle = self.latestHandleForBinding(application, binding_id) orelse return null;
+        const latest = self.attempt(application, handle) orelse return null;
+        return .{
+            .account_id = latest.account_id,
+            .grant_generation = latest.grant_generation orelse return null,
+            .route_generation = latest.route_generation orelse return null,
+        };
+    }
+    pub fn hasNativeBindingHistory(self: *const Ledger, application: []const u8, binding_id: []const u8, reference: native_owner.NativeRef) bool {
+        for (self.records.items) |item| {
+            const original = item.intent.native_ref orelse continue;
+            if (original.same(reference) and eql(item.intent.key.application, application) and eql(item.intent.binding_id, binding_id)) return true;
+        }
+        return false;
+    }
+    pub fn generationHeadForNativeBinding(self: *const Ledger, application: []const u8, binding_id: []const u8, reference: native_owner.NativeRef) ?GenerationHead {
+        var latest: ?*const Attempt = null;
+        for (self.records.items) |*item| {
+            const original = item.intent.native_ref orelse continue;
+            if (!original.same(reference) or !eql(item.intent.key.application, application) or !eql(item.intent.binding_id, binding_id)) continue;
+            if (latest == null or item.first.issued_sequence > latest.?.issued_sequence) latest = &item.first;
+            if (item.alternate) |*alternate| {
+                if (alternate.issued_sequence > latest.?.issued_sequence) latest = alternate;
+            }
+        }
+        const held = latest orelse return null;
+        return .{
+            .account_id = held.account_id,
+            .grant_generation = held.grant_generation orelse return null,
+            .route_generation = held.route_generation orelse return null,
+        };
+    }
     /// This preflight is read-only; issue is the sole budget-consuming action.
     pub fn checkIssue(self: *const Ledger, intent: Intent) !u8 {
         const number = try self.checkIntent(intent);
@@ -200,6 +249,13 @@ pub const Ledger = struct {
         return if (self.record(intent.key)) |held| held.first.account_id else null;
     }
     pub fn issue(self: *Ledger, intent: Intent, lease_handle: []const u8, account_id: []const u8, expires_at: i64) !u8 {
+        return self.issueInternal(intent, lease_handle, account_id, expires_at, null, null);
+    }
+    pub fn issueWithGenerations(self: *Ledger, intent: Intent, lease_handle: []const u8, account_id: []const u8, expires_at: i64, grant_generation: u64, route_generation: u64) !u8 {
+        if (grant_generation == 0 or route_generation == 0) return error.InvalidGeneration;
+        return self.issueInternal(intent, lease_handle, account_id, expires_at, grant_generation, route_generation);
+    }
+    fn issueInternal(self: *Ledger, intent: Intent, lease_handle: []const u8, account_id: []const u8, expires_at: i64, grant_generation: ?u64, route_generation: ?u64) !u8 {
         const number = try self.checkIntent(intent);
         const sequence = try std.math.add(u64, self.last_sequence, 1);
         if (lease_handle.len != 64 or account_id.len == 0 or account_id.len > 4096) return error.InvalidRequestAuthority;
@@ -214,7 +270,7 @@ pub const Ledger = struct {
         if (number == 2) {
             for (self.records.items) |*item| if (sameKey(item.intent.key, intent.key)) {
                 if (eql(item.first.account_id, account_id)) return error.RejectedAccount;
-                item.alternate = try self.cloneAttempt(.{ .lease_handle = lease_handle, .account_id = account_id, .expires_at = expires_at, .issued_sequence = sequence });
+                item.alternate = try self.cloneAttempt(.{ .lease_handle = lease_handle, .account_id = account_id, .expires_at = expires_at, .grant_generation = grant_generation, .route_generation = route_generation, .issued_sequence = sequence });
                 self.last_sequence = sequence;
                 self.reserved_snapshot_bytes += additional;
                 return number;
@@ -223,7 +279,7 @@ pub const Ledger = struct {
         }
         const owned_intent = try self.cloneIntent(intent);
         errdefer self.freeIntent(owned_intent);
-        const owned_attempt = try self.cloneAttempt(.{ .lease_handle = lease_handle, .account_id = account_id, .expires_at = expires_at, .issued_sequence = sequence });
+        const owned_attempt = try self.cloneAttempt(.{ .lease_handle = lease_handle, .account_id = account_id, .expires_at = expires_at, .grant_generation = grant_generation, .route_generation = route_generation, .issued_sequence = sequence });
         errdefer self.freeAttempt(owned_attempt);
         try self.records.append(self.allocator, .{ .intent = owned_intent, .first = owned_attempt });
         self.last_sequence = sequence;
@@ -296,7 +352,7 @@ pub const Ledger = struct {
         }
         for (saved.records) |item| {
             if (self.record(item.intent.key) != null) return error.DuplicateRequest;
-            _ = try self.issue(item.intent, item.first.lease_handle, item.first.account_id, item.first.expires_at);
+            _ = try self.issueInternal(item.intent, item.first.lease_handle, item.first.account_id, item.first.expires_at, item.first.grant_generation, item.first.route_generation);
             const target = &self.records.items[self.records.items.len - 1];
             try validateAttempt(item.first);
             target.first.state = item.first.state;
@@ -305,7 +361,7 @@ pub const Ledger = struct {
             target.first.terminal_report = item.first.terminal_report;
             if (item.alternate) |alternate| {
                 // issue checks the immutable intent and rejected primary fence.
-                _ = try self.issue(item.intent, alternate.lease_handle, alternate.account_id, alternate.expires_at);
+                _ = try self.issueInternal(item.intent, alternate.lease_handle, alternate.account_id, alternate.expires_at, alternate.grant_generation, alternate.route_generation);
                 try validateAttempt(alternate);
                 target.alternate.?.state = alternate.state;
                 target.alternate.?.issued_sequence = alternate.issued_sequence;
@@ -403,6 +459,8 @@ fn recoverAttempt(attempt: *Attempt) void {
     if (attempt.state == .issued or attempt.state == .accepted) attempt.state = .unknown;
 }
 fn validateAttempt(value: Attempt) !void {
+    if ((value.grant_generation == null) != (value.route_generation == null)) return error.InvalidRequestSnapshot;
+    if (value.grant_generation) |generation| if (generation == 0 or value.route_generation.? == 0) return error.InvalidRequestSnapshot;
     if (value.accepted_report) |report| if (report.event != .accepted) return error.InvalidRequestSnapshot;
     if (value.terminal_report) |report| {
         if (report.event == .accepted) return error.InvalidRequestSnapshot;
@@ -667,4 +725,53 @@ test "invalid UTF8 authority fields reserve the serializer numeric array represe
     try std.testing.expectEqual(ledger.reservedSnapshotBytes(), restored.reservedSnapshotBytes());
     restored.recoverAfterRestart();
     try std.testing.expectError(error.AttemptBudgetExhausted, restored.checkIssue(intent));
+}
+
+test "generation heads survive bounded JSON recovery and malformed heads refuse" {
+    const allocator = std.testing.allocator;
+    var ledger = Ledger.init(allocator, 2);
+    defer ledger.deinit();
+    _ = try ledger.issueWithGenerations(fixture, &fixture_1, "account-a", 1, std.math.maxInt(u64) - 1, std.math.maxInt(u64) - 1);
+    _ = try ledger.report(&fixture_1, rejection);
+    _ = try ledger.issueWithGenerations(fixture, &fixture_2, "account-b", 2, std.math.maxInt(u64), std.math.maxInt(u64));
+    const json = try std.json.Stringify.valueAlloc(allocator, ledger.snapshot(), .{});
+    defer allocator.free(json);
+    try std.testing.expect(json.len <= ledger.reservedSnapshotBytes());
+    const parsed = try std.json.parseFromSlice(Snapshot, allocator, json, .{});
+    defer parsed.deinit();
+    var restored = try Ledger.fromSnapshot(allocator, 2, parsed.value);
+    defer restored.deinit();
+    const head = restored.generationHeadForBinding("codex", "binding").?;
+    try std.testing.expectEqualStrings("account-b", head.account_id);
+    try std.testing.expectEqual(std.math.maxInt(u64), head.grant_generation);
+    try std.testing.expectEqual(std.math.maxInt(u64), head.route_generation);
+    try std.testing.expect(restored.hasBindingHistory("codex", "binding"));
+    var partial = restored.records.items[0];
+    partial.first.route_generation = null;
+    try std.testing.expectError(error.InvalidRequestSnapshot, Ledger.fromSnapshot(allocator, 2, .{ .records = &.{partial} }));
+    var zero = restored.records.items[0];
+    zero.first.grant_generation = 0;
+    try std.testing.expectError(error.InvalidRequestSnapshot, Ledger.fromSnapshot(allocator, 2, .{ .records = &.{zero} }));
+}
+
+test "legacy JSON without generation heads preserves replay fences and exact reports" {
+    const allocator = std.testing.allocator;
+    const legacy_json = "{\"records\":[{\"intent\":{\"key\":{\"application\":\"codex\",\"session_id\":\"native-thread\",\"request_id\":\"request-1\"},\"binding_id\":\"binding\",\"demand_fingerprint\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"native_ref\":null},\"first\":{\"lease_handle\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"account_id\":\"account-a\",\"expires_at\":1,\"issued_sequence\":1,\"state\":\"issued\",\"accepted_report\":null,\"terminal_report\":null}}]}";
+    const parsed = try std.json.parseFromSlice(Snapshot, allocator, legacy_json, .{});
+    defer parsed.deinit();
+    var restored = try Ledger.fromSnapshot(allocator, 1, parsed.value);
+    defer restored.deinit();
+    try std.testing.expect(restored.hasBindingHistory("codex", "binding"));
+    try std.testing.expect(restored.generationHeadForBinding("codex", "binding") == null);
+    try std.testing.expect(try restored.report(&fixture_1, .{ .event = .accepted }));
+    try std.testing.expect(!(try restored.report(&fixture_1, .{ .event = .accepted })));
+    const json = try std.json.Stringify.valueAlloc(allocator, restored.snapshot(), .{});
+    defer allocator.free(json);
+    try std.testing.expect(json.len <= restored.reservedSnapshotBytes());
+    const reparsed = try std.json.parseFromSlice(Snapshot, allocator, json, .{});
+    defer reparsed.deinit();
+    var again = try Ledger.fromSnapshot(allocator, 1, reparsed.value);
+    defer again.deinit();
+    try std.testing.expect(again.generationHeadForBinding("codex", "binding") == null);
+    try std.testing.expectError(error.AttemptBudgetExhausted, again.checkIssue(fixture));
 }

@@ -1,0 +1,31 @@
+{
+  "schema_version": 2,
+  "kind": "omux-native-sdk-carrier-metadata-input-v2",
+  "status": "selected-qualified-carrier-for-metadata",
+  "selection": {
+    "original_selection": {
+      "kind": "omux-native-source-acquisition-metadata-input-v1",
+      "source_root": "/home/jess/.local/state/omux-execution-20261005/7cf215c2-a7eb-4983-bc7b-3f29cd20b5ba/output-base/execroot/_main/bazel-out/k8-fastbuild/testlogs/tools/codex_native_source_acquisition_source_producer/test.outputs/native-source-acquisition-source",
+      "source_receipt_sha256": "9e18ed5731a4474d0e9981cfb08da6e3f3e130014615a2dd9a8e26f06246e344",
+      "source_inventory_sha256": "8542cbe124d74046f20c92df2e304661cd2a9bd9bc5b2df1bc700ce7bf867762",
+      "export_root": "/srv/fast-local/jess/state/codex/omux-integrated-execution-20261005/e5b17d7e-d19d-4cb2-be22-41a86b98af7b/sdk-private/sdk-export",
+      "export_receipt_sha256": "1aa4c87d689f464e576a5c6a51b4c6350a8f0346f6b94299856d01db5147d4f0",
+      "binding_receipt_sha256": "506e05870f323c7c148bc50c99b7f2422db39f669c460074e0770f67a1329a84"
+    },
+    "carrier": {
+      "receipt_sha256": "ee33a995806875e369eb94e657d876ae39166edbc9e524115b0d9f2fcc47f9ba"
+    },
+    "qualification": {
+      "producer": {
+        "receipt": "/home/jess/.local/state/omux-execution-20261005/221deaaa-02fb-482f-a585-f75e24c39821/receipt.json",
+        "sha256": "6dc4f3545268fe0870aebc63e8d767149cc059e47e5710030baf7316a530527f",
+        "source_commit": "f95df3382a3ef83830b842854ef55c0187b1d786",
+        "graph_sha256": "7b95764965662f34cc48cbb6be067c63d4fb1f73dbd108d03d552b073c1346a0"
+      },
+      "report": {
+        "path": "/home/jess/.local/state/omux-execution-20261005/221deaaa-02fb-482f-a585-f75e24c39821/output-base/execroot/_main/bazel-out/k8-fastbuild/testlogs/tools/codex_native_sdk_carrier_seal_producer/test.outputs/sdk-private/native-sdk-carrier-producer.json",
+        "sha256": "7d6733168ea5653ec31b7e1af15f9779e6325bd05fe601e4f605dd88a6760991"
+      }
+    }
+  }
+}

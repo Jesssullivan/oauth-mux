@@ -5,18 +5,31 @@ The native reset is experimental and unshipped. Start with the
 continue using ordinary terminal applications. The [authority map](authority-map.md)
 resolves design, implementation, evidence and historical release claims.
 
-The current execution sequence is the [fifteen-hour integrated delivery sprint](plans/omux-integrated-delivery-sprint-2026-10-05.md),
+The current execution plan is the [October 27 native-continuity parallel sprint](plans/omux-native-continuity-sprint-2026-10-27.md),
+with [durable custody notes](agent-notes/2026-10-27-native-continuity-sprint.md)
+and its [implementation ledger](../.goal/omux-native-continuity-2026-10-27.json).
+It preserves the original mixed reset checkout, converges PR #541 with current
+main, and keeps native/live acceptance separate from source and synthetic passes.
+
+The original execution sequence is the [fifteen-hour integrated delivery sprint](plans/omux-integrated-delivery-sprint-2026-10-05.md),
 `2026-10-05 04:03:36–19:03:36 UTC`, with [durable workstream notes](agent-notes/2026-10-05-sess-omux-integrated-delivery.md)
 and the [implementation ledger](../.goal/omux-integrated-delivery-2026-10-05.json).
 Omux develops the adapter for each application; a vendor-supplied Codex hook is
 not a dependency. The architecture reset remains the SSOT and all release claims
 remain version-bound to evidence.
 
+The [October 11, 17:57 UTC current checkpoint](agent-notes/2026-10-11-1757UTC-current-product-checkpoint.md)
+records later source-bound readiness and site qualification, actual native failure,
+and pending execution without installed/live promotion. The [morning product report](agent-notes/2026-10-11-product-reality-and-work-order.md)
+and its [pinned audit index](agent-notes/2026-10-11-product-reality-reattachment-index.json)
+preserve the original 24-workstream review and dated source scope. The [October 10 checkpoint](agent-notes/2026-10-10-native-peer-lifecycle-implementation.md#october-10-post-cleanup-operational-checkpoint)
+retains its original source/model/vault scope; later work inherits none of its proof.
+
 The original fifteen-hour checkpoint was incomplete; resumed implementation
-retains that clock. Current ledger rows record five scoped passes: authority,
+retains that clock. The historical ledger records five scoped passes: authority,
 containment, installed Linux channel/setup and local SPA delivery. Actual
 Chromium synthetic recovery and selected-generation daemon restart are partial
-browser/development-loop evidence, with six gates still open. Next proof lanes
+browser/development-loop evidence, with six gates still open at that checkpoint. Its next proof lanes
 are Yoga operator-local Wayland consent, paired Home Manager acquisition and
 evaluation, and complete native dependencies/candidate qualification. Provider
 grants, native continuity and achieved reliability baselines remain unproved.
@@ -30,6 +43,7 @@ grants, native continuity and achieved reliability baselines remain unproved.
 | Recorded design decisions | [ADR index](decisions/README.md) |
 | Identity, sources, grants and secret custody | [Lifecycle contract](spec/native-lifecycle-and-custody.md), [threat model](security/native-account-threat-model.md) |
 | Native attachment and safe request handoff | [Adapter contract](spec/native-adapter-contract.md) |
+| Browser acquisition declarations, context and enrollment join | [Browser acquisition contract](spec/browser-acquisition-contract.md) |
 | Reliability targets and SLA eligibility | [Service objectives](reliability/service-objectives.md) |
 | Status, failures and repair | [Native operations](runbooks/native-operations.md) |
 | Repository duties and claim custody | [Repository roles](governance/repository-roles.md) |

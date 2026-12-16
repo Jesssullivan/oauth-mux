@@ -1,0 +1,64 @@
+{
+  "kind": "native-siwc-five-path-delta-v4",
+  "patch": {
+    "bytes": 55075,
+    "sha256": "f15898c8b44c40154dd2379812bf3cbe6b66efb149a3b21493b4a55f6079ac9e"
+  },
+  "paths": [
+    {
+      "after": {
+        "bytes": 140610,
+        "sha256": "7ff880b2e45d7b3e407e6281728beda83190f005431c3f698d0d66d2aada2316"
+      },
+      "before": {
+        "bytes": 111330,
+        "sha256": "e24edb39659373ded3d54f70aef59e4038a54299edfc1db55f21e0b3a2716637"
+      },
+      "logical_mode": "100644",
+      "path": "codex-rs/core/src/auth_broker.rs"
+    },
+    {
+      "after": {
+        "bytes": 6089,
+        "sha256": "c640256c8c6a326364899dd55f8babaf8a13dc32ec5203792f7d1d7644799f48"
+      },
+      "before": null,
+      "logical_mode": "100644",
+      "path": "codex-rs/core/src/broker_request_profile.rs"
+    },
+    {
+      "after": {
+        "bytes": 6865,
+        "sha256": "34e85ecf7d87a5119cb1194dc4ec28743a2f125a99f75ba01a85eec48692a487"
+      },
+      "before": null,
+      "logical_mode": "100644",
+      "path": "codex-rs/core/src/broker_request_profile_tests.rs"
+    },
+    {
+      "after": {
+        "bytes": 134090,
+        "sha256": "2c0fd82f111ba658e296c5bb1f75d4c71d96e3568af043eaadb16935ba031451"
+      },
+      "before": {
+        "bytes": 131694,
+        "sha256": "6335af1ac5da3552853788144790da8af25d35dc2be3e08ac906392fd2b96874"
+      },
+      "logical_mode": "100644",
+      "path": "codex-rs/core/src/client.rs"
+    },
+    {
+      "after": {
+        "bytes": 8849,
+        "sha256": "b682d28c086784077b3128a9cc4416e20b30f89d260b44b9816b707577d3b502"
+      },
+      "before": {
+        "bytes": 8821,
+        "sha256": "457f430a3ec21ea5c54e2a84e382e8f258df4e7d0778a0f25163a672609e3e99"
+      },
+      "logical_mode": "100644",
+      "path": "codex-rs/core/src/lib.rs"
+    }
+  ],
+  "schema_version": 1
+}

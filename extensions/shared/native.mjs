@@ -1,6 +1,6 @@
 import { AcquisitionError, NATIVE_HOST, makeHealthEnvelope, validateHealthResponse } from "./protocol.mjs";
 
-export function sendNativeRequest(api, envelope, { timeoutMs = 10000, setTimer = setTimeout, clearTimer = clearTimeout, healthEnvelope } = {}) {
+export function sendNativeRequest(api, envelope, { timeoutMs = 10000, setTimer = setTimeout, clearTimer = clearTimeout, healthEnvelope, onHealth } = {}) {
   if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 10000) return Promise.reject(new AcquisitionError("invalid_native_timeout"));
   return new Promise((resolve, reject) => {
     let port;
@@ -13,8 +13,8 @@ export function sendNativeRequest(api, envelope, { timeoutMs = 10000, setTimer =
       if (timer !== undefined) clearTimer(timer);
       port?.onMessage.removeListener(onMessage);
       port?.onDisconnect.removeListener(onDisconnect);
-      // Disconnect closes native-host transport; source actions are idempotent
-      // if the daemon committed before a response/transport timeout was seen.
+      // Closing transport cannot cancel a delayed daemon operation or establish
+      // its outcome. Recovery uses the retained identity's read-only outcome query.
       if (port) {
         try { port.disconnect(); } catch { /* A disconnected port needs no cleanup. */ }
       }
@@ -25,7 +25,8 @@ export function sendNativeRequest(api, envelope, { timeoutMs = 10000, setTimer =
       if (settled) return;
       if (!awaitingHealth) return finish(null, response);
       try {
-        validateHealthResponse(response, healthEnvelope.id);
+        const health = validateHealthResponse(response, healthEnvelope.id);
+        if (onHealth) onHealth(health);
       } catch (error) {
         finish(error instanceof AcquisitionError ? error : new AcquisitionError("invalid_native_response"));
         return;

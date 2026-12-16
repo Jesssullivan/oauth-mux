@@ -699,6 +699,14 @@ test "grants for one identity share a cooldown and quota bucket including genuin
     try std.testing.expectEqual(@as(usize, 1), aggregate.buckets);
     try std.testing.expectEqual(@as(f64, 0), aggregate.remaining);
     try std.testing.expectEqual(@as(?f64, 5000), aggregate.limit);
+    const view = domain.redactedAggregationView(aggregate);
+    try std.testing.expectEqual(domain.CapacityState.exhausted, view.capacity);
+    try std.testing.expectEqual(@as(?i64, 4060), view.observed_at);
+    try std.testing.expectEqual(@as(?i64, 4180), view.expires_at);
+    const stale = domain.redactedAggregationView(state.aggregate("github", "https://github.com", github_core, 3600, 7200, 4180));
+    try std.testing.expectEqual(domain.CapacityState.unknown, stale.capacity);
+    try std.testing.expect(stale.remaining == null);
+    try std.testing.expect(stale.observed_at == null);
 }
 
 fn exerciseAllocationFailure(allocator: std.mem.Allocator) !void {
@@ -774,6 +782,7 @@ test "Codex windows retain percentages and feature scope independently of usage 
         } else if (eql(observation.resource.scope, "codex:feature:codex-reviews")) {
             try std.testing.expectEqual(domain.ObservationStatus.unavailable, observation.status);
             try std.testing.expectEqual(@as(f64, 0), observation.remaining);
+            try std.testing.expectEqual(domain.CapacityState.unavailable, domain.redactedObservationView(observation, 4000).capacity);
         }
     }
     try std.testing.expectEqual(@as(usize, 3), windows);

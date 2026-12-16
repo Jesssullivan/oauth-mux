@@ -18,6 +18,24 @@ pub const Identity = struct {
     verified: bool = false,
 };
 pub const AccountLifecycle = enum { active, paused, draining };
+pub const EvidenceState = enum {
+    unknown,
+    verified,
+    failed,
+
+    pub fn ready(self: EvidenceState) bool {
+        return self == .verified;
+    }
+};
+pub const AccountEvidence = struct {
+    grant: EvidenceState = .unknown,
+    entitlement: EvidenceState = .unknown,
+    readiness: EvidenceState = .unknown,
+
+    pub fn ready(self: AccountEvidence) bool {
+        return self.grant.ready() and self.entitlement.ready() and self.readiness.ready();
+    }
+};
 pub const Account = struct {
     id: []const u8,
     identity: Identity,
@@ -26,6 +44,31 @@ pub const Account = struct {
     lifecycle: AccountLifecycle = .active,
     source_ids: []const []const u8 = &.{},
 };
+pub const RedactedAccountView = struct {
+    id: []const u8,
+    label: []const u8,
+    account_type: []const u8,
+    lifecycle: AccountLifecycle,
+    identity: struct { provider: []const u8, verified: bool },
+    source_ids: []const []const u8,
+    evidence: AccountEvidence,
+
+    pub fn ready(self: RedactedAccountView) bool {
+        return self.lifecycle == .active and self.identity.verified and self.evidence.ready();
+    }
+};
+
+pub fn redactedAccountView(account: Account, evidence: AccountEvidence) RedactedAccountView {
+    return .{
+        .id = account.id,
+        .label = account.label,
+        .account_type = account.account_type,
+        .lifecycle = account.lifecycle,
+        .identity = .{ .provider = account.identity.provider, .verified = account.identity.verified },
+        .source_ids = account.source_ids,
+        .evidence = evidence,
+    };
+}
 pub const SourceKind = enum { native_store, oauth, browser, explicit };
 pub const SourceStatus = enum { connected, detached, disconnected };
 pub const Source = struct {
@@ -42,7 +85,8 @@ pub const Enrollment = struct {
     source_id: []const u8,
     identity: Identity,
     label: []const u8 = "",
-    account_type: []const u8 = "generic",
+    /// Descriptive verified metadata; omission preserves an existing account's type.
+    account_type: ?[]const u8 = null,
 };
 pub const EnrollmentResult = struct {
     status: enum { enrolled, existing, quarantined, tombstoned },
@@ -95,6 +139,56 @@ pub const Observation = struct {
     status: ObservationStatus = .ready,
     provenance: ObservationProvenance,
 };
+pub const Freshness = enum { unknown, current, stale };
+pub const CapacityState = enum { unknown, available, unavailable, exhausted };
+pub const RedactedObservationView = struct {
+    account_id: []const u8,
+    resource: Resource,
+    bucket_id: []const u8,
+    remaining: ?f64,
+    limit: ?f64,
+    window_start: i64,
+    window_end: i64,
+    observed_at: i64,
+    expires_at: i64,
+    status: ObservationStatus,
+    provenance: ObservationProvenance,
+    freshness: Freshness,
+    capacity: CapacityState,
+};
+
+pub fn observationFreshness(observation: Observation, now: i64) Freshness {
+    if (observation.status == .unknown or observation.observed_at > now or observation.window_start > now) return .unknown;
+    if (observation.expires_at <= now or observation.window_end <= now) return .stale;
+    return .current;
+}
+
+pub fn redactedObservationView(observation: Observation, now: i64) RedactedObservationView {
+    const freshness = observationFreshness(observation, now);
+    const current = freshness == .current;
+    return .{
+        .account_id = observation.account_id,
+        .resource = observation.resource,
+        .bucket_id = observation.bucket_id,
+        .remaining = if (current) observation.remaining else null,
+        .limit = if (current) observation.limit else null,
+        .window_start = observation.window_start,
+        .window_end = observation.window_end,
+        .observed_at = observation.observed_at,
+        .expires_at = observation.expires_at,
+        .status = observation.status,
+        .provenance = observation.provenance,
+        .freshness = freshness,
+        .capacity = if (!current)
+            .unknown
+        else if (observation.status == .unavailable)
+            .unavailable
+        else if (observation.remaining == 0)
+            .exhausted
+        else
+            .available,
+    };
+}
 pub const Demand = struct {
     provider: []const u8,
     issuer: ?[]const u8 = null,
@@ -106,6 +200,7 @@ pub const Demand = struct {
     now: i64,
     requires_capacity: bool = false,
     allow_browser_bound: bool = false,
+    credential_kind: ?CredentialKind = null,
     allowed_account_ids: []const []const u8 = &.{},
 };
 pub const Selection = struct {
@@ -178,7 +273,37 @@ pub const Aggregation = struct {
     limit: ?f64 = 0,
     buckets: usize = 0,
     unknown_buckets: usize = 0,
+    observed_at: ?i64 = null,
+    expires_at: ?i64 = null,
 };
+pub const RedactedAggregationView = struct {
+    complete: bool,
+    remaining: ?f64,
+    limit: ?f64,
+    buckets: usize,
+    unknown_buckets: usize,
+    observed_at: ?i64,
+    expires_at: ?i64,
+    capacity: CapacityState,
+};
+
+pub fn redactedAggregationView(aggregate: Aggregation) RedactedAggregationView {
+    return .{
+        .complete = aggregate.complete,
+        .remaining = if (aggregate.complete) aggregate.remaining else null,
+        .limit = if (aggregate.complete) aggregate.limit else null,
+        .buckets = aggregate.buckets,
+        .unknown_buckets = aggregate.unknown_buckets,
+        .observed_at = aggregate.observed_at,
+        .expires_at = aggregate.expires_at,
+        .capacity = if (!aggregate.complete)
+            .unknown
+        else if (aggregate.remaining == 0)
+            .exhausted
+        else
+            .available,
+    };
+}
 /// Snapshot contains no access tokens, refresh tokens, cookies or factor material.
 pub const Snapshot = struct {
     schema_version: u32 = 1,
@@ -660,17 +785,31 @@ pub const State = struct {
         }
         for (self.accounts.items) |*existing| {
             if (!sameIdentity(existing.identity, input.identity)) continue;
-            if (!contains(existing.source_ids, input.source_id)) {
+            const add_source = !contains(existing.source_ids, input.source_id);
+            const account_type = input.account_type orelse existing.account_type;
+            const update_type = !eql(existing.account_type, account_type);
+            // A newly verified read may refresh descriptive account metadata.
+            // It cannot change identity, labels, lifecycle or grant authority.
+            // Stage both fields before publishing either allocation.
+            const updated_type: ?[]const u8 = if (update_type) try deepClone([]const u8, self.allocator, account_type) else null;
+            errdefer if (updated_type) |updated| deepFree([]const u8, self.allocator, updated);
+            const updated_sources: ?[]const []const u8 = if (add_source) blk: {
                 if (existing.source_ids.len >= max_list_items) return error.TooManyRecords;
                 const ids = try self.allocator.alloc([]const u8, existing.source_ids.len + 1);
                 defer self.allocator.free(ids);
                 @memcpy(ids[0..existing.source_ids.len], existing.source_ids);
                 ids[existing.source_ids.len] = input.source_id;
-                const updated = try deepClone([]const []const u8, self.allocator, ids);
+                break :blk try deepClone([]const []const u8, self.allocator, ids);
+            } else null;
+            if (updated_sources) |ids| {
                 deepFree([]const []const u8, self.allocator, existing.source_ids);
-                existing.source_ids = updated;
-                self.changed();
+                existing.source_ids = ids;
             }
+            if (updated_type) |updated| {
+                deepFree([]const u8, self.allocator, existing.account_type);
+                existing.account_type = updated;
+            }
+            if (add_source or update_type) self.changed();
             return .{ .status = .existing, .account_id = existing.id };
         }
         const source_ids = [_][]const u8{input.source_id};
@@ -678,7 +817,7 @@ pub const State = struct {
             .id = input.account_id,
             .identity = input.identity,
             .label = input.label,
-            .account_type = input.account_type,
+            .account_type = input.account_type orelse "generic",
             .source_ids = &source_ids,
         });
         self.changed();
@@ -793,6 +932,8 @@ pub const State = struct {
                 result.unknown_buckets += 1;
                 continue;
             }
+            result.observed_at = if (result.observed_at) |observed_at| @max(observed_at, observation.observed_at) else observation.observed_at;
+            result.expires_at = if (result.expires_at) |expires_at| @min(expires_at, observation.expires_at, observation.window_end) else @min(observation.expires_at, observation.window_end);
             var previous = false;
             for (self.observations.items[0..i]) |other| {
                 if (self.sameBucket(other, observation) and freshForAggregation(other, now)) {
@@ -1050,6 +1191,7 @@ pub const State = struct {
         const source = self.sources.items[self.sourceIndex(g.source_id) orelse return false];
         if (source.status == .disconnected or source.authorized_at > demand.now or !unexpired(source.authorized_until, demand.now)) return false;
         if (demand.issuer) |issuer| if (!eql(owner.identity.issuer, issuer)) return false;
+        if (demand.credential_kind) |kind| if (g.credential_kind != kind) return false;
         if (g.credential_kind == .oauth_refresh) return false;
         if (g.credential_kind == .browser_bound and (!demand.allow_browser_bound or source.status != .connected)) return false;
         if (source.status == .detached and g.ownership == .external and g.credential_kind == .browser_bound) return false;
@@ -1198,7 +1340,8 @@ fn validateScopes(scopes: []const []const u8) !void {
     }
 }
 fn sameGrantAuthority(a: Grant, b: Grant) bool {
-    if (a.credential_kind != b.credential_kind or !eql(a.audience, b.audience) or a.scopes.len != b.scopes.len or a.purposes.len != b.purposes.len) return false;
+    // Ordinary credential replacement is not renewal-writer adoption.
+    if (a.ownership != b.ownership or a.credential_kind != b.credential_kind or !eql(a.audience, b.audience) or a.scopes.len != b.scopes.len or a.purposes.len != b.purposes.len) return false;
     for (a.scopes) |scope| if (!contains(b.scopes, scope)) return false;
     for (a.purposes) |purpose| if (!hasPurpose(b, purpose)) return false;
     return true;
@@ -1373,12 +1516,15 @@ test "R-N13 native acquisition growth includes complete immutable references at 
     try std.testing.expectError(error.GenerationConflict, acquisitionGrowth(binding, legacy_lease));
 }
 fn fixtureState() !State {
+    return fixtureStateWithOwnership(.omux);
+}
+fn fixtureStateWithOwnership(ownership: RenewalOwnership) !State {
     var state = State.init(std.testing.allocator);
     errdefer state.deinit();
     _ = try state.connectSource(.{ .id = "source", .kind = .oauth });
     _ = try state.enroll(.{ .account_id = "account-a", .source_id = "source", .identity = fixtureIdentity("alice") }, 0);
     _ = try state.enroll(.{ .account_id = "account-b", .source_id = "source", .identity = fixtureIdentity("bob") }, 0);
-    _ = try state.addGrant(.{ .id = "grant-a", .account_id = "account-a", .source_id = "source", .credential_kind = .oauth_access, .ownership = .omux, .audience = "https://api.example", .purposes = &.{.request} });
+    _ = try state.addGrant(.{ .id = "grant-a", .account_id = "account-a", .source_id = "source", .credential_kind = .oauth_access, .ownership = ownership, .audience = "https://api.example", .purposes = &.{.request} });
     _ = try state.addGrant(.{ .id = "grant-b", .account_id = "account-b", .source_id = "source", .credential_kind = .oauth_access, .ownership = .omux, .audience = "https://api.example", .purposes = &.{.request} });
     return state;
 }
@@ -1387,6 +1533,124 @@ fn fixtureDemand() Demand {
 }
 fn fixtureObservation(account_id: []const u8, bucket: []const u8, remaining: f64) Observation {
     return .{ .account_id = account_id, .resource = .{ .kind = "requests" }, .bucket_id = bucket, .remaining = remaining, .limit = 100, .window_start = 0, .window_end = 100, .observed_at = 1, .expires_at = 50, .provenance = .fixture };
+}
+
+test "credential-kind demand filters mixed grants and incompatible sticky routes" {
+    var state = try fixtureState();
+    defer state.deinit();
+    state.grants.items[0].credential_kind = .cookie_session;
+    state.grants.items[1].credential_kind = .api_key;
+    _ = try state.addGrant(.{ .id = "refresh-only", .account_id = "account-a", .source_id = "source", .credential_kind = .oauth_refresh, .ownership = .omux, .audience = "https://api.example", .purposes = &.{.renewal} });
+    _ = try state.addGrant(.{ .id = "browser-only", .account_id = "account-a", .source_id = "source", .credential_kind = .browser_bound, .ownership = .external, .audience = "https://api.example", .purposes = &.{.request} });
+    _ = try state.bind(.{ .id = "sticky-oauth", .application = "claude", .session_id = "thread", .account_id = "account-a", .grant_id = "grant-a", .grant_generation = 1 });
+    var demand = fixtureDemand();
+    demand.credential_kind = .api_key;
+    const selected = try state.select(demand, "sticky-oauth");
+    try std.testing.expectEqualStrings("account-b", selected.account_id);
+    try std.testing.expectEqualStrings("grant-b", selected.grant_id);
+    try std.testing.expect(!selected.sticky);
+    try std.testing.expectEqualStrings("account-a", (try state.select(fixtureDemand(), null)).account_id);
+}
+
+test "redacted account views keep independent evidence unknown and omit provider identity" {
+    const account: Account = .{
+        .id = "opaque-account",
+        .identity = fixtureIdentity("raw-provider-subject"),
+        .label = "Operator label",
+        .lifecycle = .paused,
+    };
+    var view = redactedAccountView(account, .{});
+    try std.testing.expect(!view.ready());
+    try std.testing.expectEqual(EvidenceState.unknown, view.evidence.grant);
+    try std.testing.expectEqual(EvidenceState.unknown, view.evidence.entitlement);
+    try std.testing.expectEqual(EvidenceState.unknown, view.evidence.readiness);
+
+    view.lifecycle = .active;
+    view.evidence.grant = .verified;
+    try std.testing.expect(!view.ready());
+    view.evidence.entitlement = .verified;
+    view.evidence.readiness = .verified;
+    try std.testing.expect(view.ready());
+    view.lifecycle = .draining;
+    try std.testing.expect(!view.ready());
+    view.lifecycle = .active;
+    view.identity.verified = false;
+    try std.testing.expect(!view.ready());
+
+    const encoded = try std.json.Stringify.valueAlloc(std.testing.allocator, view, .{});
+    defer std.testing.allocator.free(encoded);
+    for ([_][]const u8{ "raw-provider-subject", "https://issuer.example", "subject", "tenant", "issuer", "access_token", "refresh_token" }) |forbidden| {
+        try std.testing.expect(std.mem.indexOf(u8, encoded, forbidden) == null);
+    }
+    const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, encoded, .{});
+    defer parsed.deinit();
+    const identity = parsed.value.object.get("identity").?.object;
+    try std.testing.expectEqualStrings("example", identity.get("provider").?.string);
+    try std.testing.expect(!identity.get("verified").?.bool);
+    try std.testing.expectEqual(@as(usize, 2), identity.count());
+}
+
+test "redacted observation freshness and capacity never promote unknown or stale zero" {
+    const Case = struct {
+        status: ObservationStatus,
+        remaining: f64,
+        now: i64,
+        freshness: Freshness,
+        capacity: CapacityState,
+        numeric: bool,
+    };
+    const cases = [_]Case{
+        .{ .status = .unknown, .remaining = 0, .now = 10, .freshness = .unknown, .capacity = .unknown, .numeric = false },
+        .{ .status = .ready, .remaining = 0, .now = 50, .freshness = .stale, .capacity = .unknown, .numeric = false },
+        .{ .status = .ready, .remaining = 0, .now = 10, .freshness = .current, .capacity = .exhausted, .numeric = true },
+        .{ .status = .unavailable, .remaining = 0, .now = 10, .freshness = .current, .capacity = .unavailable, .numeric = true },
+        .{ .status = .ready, .remaining = 5, .now = 10, .freshness = .current, .capacity = .available, .numeric = true },
+    };
+    for (cases) |case| {
+        var observation = fixtureObservation("account-a", "bucket", case.remaining);
+        observation.status = case.status;
+        const view = redactedObservationView(observation, case.now);
+        try std.testing.expectEqual(case.freshness, view.freshness);
+        try std.testing.expectEqual(case.capacity, view.capacity);
+        try std.testing.expectEqual(case.numeric, view.remaining != null);
+        try std.testing.expectEqual(case.numeric, view.limit != null);
+        try std.testing.expectEqual(ObservationProvenance.fixture, view.provenance);
+        try std.testing.expectEqual(@as(i64, 1), view.observed_at);
+        try std.testing.expectEqual(@as(i64, 50), view.expires_at);
+    }
+    var future = fixtureObservation("account-a", "bucket", 0);
+    future.window_start = 20;
+    try std.testing.expectEqual(CapacityState.unknown, redactedObservationView(future, 10).capacity);
+    future.window_start = 0;
+    future.observed_at = 20;
+    try std.testing.expectEqual(CapacityState.unknown, redactedObservationView(future, 10).capacity);
+}
+
+test "grouped redacted capacity retains freshness and incomplete never becomes exhausted" {
+    var state = try fixtureState();
+    defer state.deinit();
+    try state.observe(fixtureObservation("account-a", "shared", 0));
+    const partial = state.aggregate("example", "https://issuer.example", .{ .kind = "requests" }, 0, 100, 10);
+    const partial_view = redactedAggregationView(partial);
+    try std.testing.expect(!partial.complete);
+    try std.testing.expectEqual(CapacityState.unknown, partial_view.capacity);
+    try std.testing.expect(partial_view.remaining == null);
+    try std.testing.expect(partial_view.limit == null);
+    try std.testing.expectEqual(@as(?i64, 1), partial_view.observed_at);
+    try std.testing.expectEqual(@as(?i64, 50), partial_view.expires_at);
+    try std.testing.expectEqual(@as(usize, 1), partial_view.unknown_buckets);
+
+    try state.observe(fixtureObservation("account-b", "shared", 0));
+    const complete = redactedAggregationView(state.aggregate("example", "https://issuer.example", .{ .kind = "requests" }, 0, 100, 10));
+    try std.testing.expect(complete.complete);
+    try std.testing.expectEqual(CapacityState.exhausted, complete.capacity);
+    try std.testing.expectEqual(@as(?f64, 0), complete.remaining);
+    try std.testing.expectEqual(@as(usize, 0), complete.unknown_buckets);
+
+    const stale = redactedAggregationView(state.aggregate("example", "https://issuer.example", .{ .kind = "requests" }, 0, 100, 50));
+    try std.testing.expectEqual(CapacityState.unknown, stale.capacity);
+    try std.testing.expect(stale.remaining == null);
+    try std.testing.expect(stale.observed_at == null);
 }
 
 test "R-N13 isolated candidate preserves associations and refuses forget without live changes" {
@@ -1538,6 +1802,105 @@ test "verified identities deduplicate across sources; unverified imports quarant
     try std.testing.expectEqual(.quarantined, uncertain.status);
     try std.testing.expectEqual(@as(usize, 1), state.quarantined_imports.items.len);
 }
+
+test "verified account type refresh preserves held native work and independent authority" {
+    var state = try fixtureStateWithOwnership(.external);
+    defer state.deinit();
+    var external = state.grant("grant-a").?;
+    external.ownership = .external;
+    external.generation += 1;
+    _ = try state.addGrant(external);
+    const before_grant = state.grant("grant-a").?;
+    const identity = state.account("account-a").?.identity;
+    const native: native_owner.NativeRef = .{ .owner_id = @splat(1), .adapter_epoch = 1, .endpoint_generation = 1, .thread_instance_generation = 1, .attachment_generation = 1 };
+    _ = try state.bind(.{ .id = "metadata-thread", .application = "codex", .session_id = "metadata-session", .native_ref = native, .account_id = "account-a", .grant_id = "grant-a", .grant_generation = external.generation });
+    _ = try state.beginLease(.{ .id = "metadata-request", .binding_id = "metadata-thread", .native_ref = native, .account_id = "account-a", .grant_id = "grant-a", .grant_generation = external.generation, .route_generation = 1, .started_at = 1, .expires_at = 100 }, 1);
+    const before_binding = state.binding("metadata-thread").?;
+    const before_lease = state.leases.items[0];
+    var demand = fixtureDemand();
+    demand.allowed_account_ids = &.{"account-a"};
+    demand.requires_capacity = true;
+    try std.testing.expectError(error.NoEligibleAccount, state.select(demand, null));
+    const revision = state.revision;
+    const refreshed = try state.enroll(.{ .account_id = "another-handle", .source_id = "source", .identity = identity, .label = "incoming label", .account_type = "future_plan" }, 10);
+    try std.testing.expectEqual(.existing, refreshed.status);
+    try std.testing.expectEqualStrings("account-a", refreshed.account_id.?);
+    try std.testing.expectEqual(revision + 1, state.revision);
+    try std.testing.expectEqualStrings("future_plan", state.account("account-a").?.account_type);
+    try std.testing.expectEqualStrings("", state.account("account-a").?.label);
+    try std.testing.expectEqualDeep(identity, state.account("account-a").?.identity);
+    try std.testing.expectEqualDeep(before_grant, state.grant("grant-a").?);
+    try std.testing.expectEqualDeep(before_binding, state.binding("metadata-thread").?);
+    try std.testing.expectEqualDeep(before_lease, state.leases.items[0]);
+    try std.testing.expectEqual(@as(usize, 0), state.observations.items.len);
+    try std.testing.expectError(error.NoEligibleAccount, state.select(demand, null));
+    try std.testing.expectError(error.InFlight, state.forget("account-a"));
+    try state.pause("account-a", true);
+    _ = try state.enroll(.{ .account_id = "another-handle", .source_id = "source", .identity = identity, .account_type = "changed_plan" }, 10);
+    try std.testing.expectEqual(AccountLifecycle.paused, state.account("account-a").?.lifecycle);
+    const unchanged = state.revision;
+    const borrowed = state.account("account-a").?;
+    _ = try state.enroll(.{ .account_id = borrowed.id, .source_id = borrowed.source_ids[0], .identity = borrowed.identity, .account_type = borrowed.account_type }, 10);
+    try std.testing.expectEqual(unchanged, state.revision);
+    _ = try state.connectSource(.{ .id = "metadata-second-source", .kind = .explicit });
+    _ = try state.enroll(.{ .account_id = "other-handle", .source_id = "metadata-second-source", .identity = identity }, 10);
+    try std.testing.expectEqualStrings("changed_plan", state.account("account-a").?.account_type);
+    try std.testing.expectEqual(@as(usize, 2), state.account("account-a").?.source_ids.len);
+    var restored = try State.fromSnapshot(std.testing.allocator, state.snapshot());
+    defer restored.deinit();
+    try std.testing.expectEqualStrings("changed_plan", restored.account("account-a").?.account_type);
+    try std.testing.expectEqual(AccountLifecycle.paused, restored.account("account-a").?.lifecycle);
+    try std.testing.expectEqualDeep(before_grant, restored.grant("grant-a").?);
+    try std.testing.expectEqualDeep(before_binding, restored.binding("metadata-thread").?);
+    try std.testing.expectEqualDeep(before_lease, restored.leases.items[0]);
+}
+
+test "account type refresh cannot bypass source identity tenant or forget fences" {
+    var state = try fixtureState();
+    defer state.deinit();
+    var uncertain = fixtureIdentity("alice");
+    uncertain.verified = false;
+    try std.testing.expectEqual(.quarantined, (try state.enroll(.{ .account_id = "account-a", .source_id = "source", .identity = uncertain, .account_type = "unverified_plan" }, 10)).status);
+    var tenant = fixtureIdentity("alice");
+    tenant.tenant = "fixture-tenant";
+    try std.testing.expectEqual(.quarantined, (try state.enroll(.{ .account_id = "account-a", .source_id = "source", .identity = tenant, .account_type = "other_tenant_plan" }, 10)).status);
+    try std.testing.expectEqualStrings("generic", state.account("account-a").?.account_type);
+    try std.testing.expectEqual(.enrolled, (try state.enroll(.{ .account_id = "tenant-account", .source_id = "source", .identity = tenant, .account_type = "other_tenant_plan" }, 10)).status);
+    try std.testing.expectEqualStrings("generic", state.account("account-a").?.account_type);
+    try std.testing.expectEqualStrings("fixture-tenant", state.account("tenant-account").?.identity.tenant);
+    try state.disconnectSource("source");
+    try std.testing.expectError(error.SourceUnauthorized, state.enroll(.{ .account_id = "account-a", .source_id = "source", .identity = fixtureIdentity("alice"), .account_type = "disconnected_plan" }, 10));
+    try std.testing.expectEqualStrings("generic", state.account("account-a").?.account_type);
+    _ = try state.connectSource(.{ .id = "source", .kind = .oauth });
+    try state.forget("account-a");
+    try std.testing.expectEqual(.tombstoned, (try state.enroll(.{ .account_id = "new-handle", .source_id = "source", .identity = fixtureIdentity("alice"), .account_type = "forgotten_plan" }, 10)).status);
+    try std.testing.expect(state.account("account-a") == null);
+    try std.testing.expect(state.account("new-handle") == null);
+    try std.testing.expectEqual(@as(usize, 1), state.tombstones.items.len);
+}
+
+fn exerciseAccountTypeRefreshAllocationFailures(allocator: std.mem.Allocator) !void {
+    var state = State.init(allocator);
+    defer state.deinit();
+    _ = try state.connectSource(.{ .id = "first", .kind = .explicit });
+    _ = try state.connectSource(.{ .id = "second", .kind = .explicit });
+    _ = try state.enroll(.{ .account_id = "account", .source_id = "first", .identity = fixtureIdentity("metadata-fixture"), .account_type = "initial_plan" }, 0);
+    const revision = state.revision;
+    _ = state.enroll(.{ .account_id = "other-handle", .source_id = "second", .identity = state.account("account").?.identity, .account_type = "changed_plan" }, 10) catch |err| {
+        try std.testing.expectEqual(revision, state.revision);
+        try std.testing.expectEqualStrings("initial_plan", state.account("account").?.account_type);
+        try std.testing.expectEqual(@as(usize, 1), state.account("account").?.source_ids.len);
+        return err;
+    };
+    try std.testing.expectEqual(revision + 1, state.revision);
+    try std.testing.expectEqualStrings("changed_plan", state.account("account").?.account_type);
+    try std.testing.expectEqual(@as(usize, 2), state.account("account").?.source_ids.len);
+}
+
+test "account type and new source association publish atomically under allocation failure" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, exerciseAccountTypeRefreshAllocationFailures, .{});
+}
+
 test "detach retains adopted grants; forget removes metadata and requires explicit reenrollment" {
     var state = try fixtureState();
     defer state.deinit();
@@ -1619,7 +1982,7 @@ test "draining prevents new leases while existing leases complete; route generat
     try std.testing.expectEqualStrings("account-b", state.binding("thread").?.account_id);
 }
 test "external refresh ownership never silently transfers; reconciliation detects stale generation" {
-    var state = try fixtureState();
+    var state = try fixtureStateWithOwnership(.external);
     defer state.deinit();
     var g = state.grant("grant-a").?;
     g.generation = 2;
@@ -1629,6 +1992,38 @@ test "external refresh ownership never silently transfers; reconciliation detect
     try std.testing.expectError(error.GenerationConflict, state.reconcile(.{ .grant_id = "grant-a", .expected_generation = 1, .next_generation = 3, .status = .quarantined }));
     try state.reconcile(.{ .grant_id = "grant-a", .expected_generation = 2, .next_generation = 3, .status = .quarantined });
     try std.testing.expectEqual(.quarantined, state.grant("grant-a").?.status);
+}
+test "ordinary grant replacements preserve writer authority and held work" {
+    for ([_]RenewalOwnership{ .external, .adopted, .omux }) |owner| {
+        var state = try fixtureStateWithOwnership(owner);
+        defer state.deinit();
+        _ = try state.bind(.{ .id = "writer-thread", .application = "native", .session_id = "session", .account_id = "account-a", .grant_id = "grant-a", .grant_generation = 1 });
+        _ = try state.beginLease(.{ .id = "held-work", .binding_id = "writer-thread", .account_id = "account-a", .grant_id = "grant-a", .grant_generation = 1, .route_generation = 1, .started_at = 1, .expires_at = 100 }, 1);
+        const before = try std.json.Stringify.valueAlloc(std.testing.allocator, state.snapshot(), .{});
+        defer std.testing.allocator.free(before);
+        for ([_]RenewalOwnership{ .external, .adopted, .omux }) |replacement_owner| {
+            if (owner == replacement_owner) continue;
+            var replacement = state.grant("grant-a").?;
+            replacement.generation += 1;
+            replacement.ownership = replacement_owner;
+            try std.testing.expectError(error.InvalidRecord, state.addGrant(replacement));
+            const after = try std.json.Stringify.valueAlloc(std.testing.allocator, state.snapshot(), .{});
+            defer std.testing.allocator.free(after);
+            try std.testing.expectEqualStrings(before, after);
+        }
+        var replacement = state.grant("grant-a").?;
+        replacement.generation += 1;
+        _ = try state.addGrant(replacement);
+        try std.testing.expectEqual(owner, state.grant("grant-a").?.ownership);
+        try std.testing.expectEqual(@as(u64, 2), state.grant("grant-a").?.generation);
+        try std.testing.expectEqual(@as(u64, 1), state.grant("grant-b").?.generation);
+        try std.testing.expectEqual(RenewalOwnership.omux, state.grant("grant-b").?.ownership);
+        try std.testing.expectEqual(@as(u64, 1), state.leases.items[0].grant_generation);
+        var restored = try State.fromSnapshot(std.testing.allocator, state.snapshot());
+        defer restored.deinit();
+        try std.testing.expectEqual(owner, restored.grant("grant-a").?.ownership);
+        try std.testing.expectEqual(@as(u64, 1), restored.leases.items[0].grant_generation);
+    }
 }
 test "snapshot is JSON serializable and validates foreign keys and schema" {
     var state = try fixtureState();

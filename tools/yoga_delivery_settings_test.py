@@ -55,20 +55,18 @@ class SettingsTests(unittest.TestCase):
     def write(self,path,data):
         path.write_bytes(data); path.chmod(0o600)
 
-    def test_raw_d631_closure_pin_is_distinct_from_canonical_inventory_manifest(self):
-        # Exact public d631 receipt and controller-evidence.json independently
-        # record this raw digest for 12way/native.json -> s3iz...-native.json.
-        raw = '7f19ccff61a0d5981641a73ab65067eac6de77e13e146b4be06ac6b36652bd41'
-        canonical_input = 'b24fb333d7cd58e57790cf02c69cf9a0c1eba3afc7359ab18318973d8b77d2c0'
+    def test_current_closure_pin_is_distinct_from_historical_inventory_manifest(self):
+        raw = settings.NATIVE
+        historical_canonical_input = 'b24fb333d7cd58e57790cf02c69cf9a0c1eba3afc7359ab18318973d8b77d2c0'
         settings.tools(dict(settings.TOOLS), raw, settings.executable.BOOTSTRAP_SHA)
-        for wrong in (canonical_input, '0' * 64):
-            with self.assertRaisesRegex(ValueError, 'unchanged-d631-controller-tools'):
+        for wrong in (historical_canonical_input, '0' * 64):
+            with self.assertRaisesRegex(ValueError, 'current-locked-controller-tools'):
                 settings.tools(dict(settings.TOOLS), wrong, settings.executable.BOOTSTRAP_SHA)
         changed = dict(settings.TOOLS, closure='/nix/store/' + 'a' * 32 + '-omux-bazel-closure')
-        with self.assertRaisesRegex(ValueError, 'unchanged-d631-controller-tools'):
+        with self.assertRaisesRegex(ValueError, 'current-locked-controller-tools'):
             settings.tools(changed, raw, settings.executable.BOOTSTRAP_SHA)
         receipt = self.receipt('a' * 64)
-        receipt['closure_manifest_sha256'] = canonical_input
+        receipt['closure_manifest_sha256'] = historical_canonical_input
         with self.assertRaisesRegex(ValueError, 'successful-same-graph-qualify-guard-epoch'):
             settings.prior_receipt(receipt, self.epoch, 'f' * 64, {'fixed': 'fixture'}, self.lock)
 

@@ -7,6 +7,7 @@ const paths = @import("paths.zig");
 const native_peer = @import("platform/peer.zig");
 const metadata = @import("platform/file_metadata.zig");
 const engine_module = @import("engine.zig");
+const claude_proxy = @import("claude_proxy.zig");
 const Engine = engine_module.Engine;
 pub const Channel = engine_module.Channel;
 
@@ -320,15 +321,30 @@ pub fn exchange(io: std.Io, allocator: std.mem.Allocator, socket_path: []const u
 
 pub fn exchangeWithTimeout(io: std.Io, allocator: std.mem.Allocator, socket_path: []const u8, payload: []const u8, timeout_ms: i64) ![]u8 {
     if (timeout_ms < 1 or timeout_ms > request_timeout_ms) return error.InvalidDeadline;
+    return exchangeUntil(io, allocator, socket_path, payload, deadlineAfter(io, timeout_ms));
+}
+
+/// Bound every transport phase by the original caller deadline. Preserve the
+/// existing per-exchange 15s ceiling even when the caller has more time.
+pub fn exchangeUntil(io: std.Io, allocator: std.mem.Allocator, socket_path: []const u8, payload: []const u8, original: std.Io.Clock.Timestamp) ![]u8 {
+    const remaining = original.durationFromNow(io).raw.toMilliseconds();
+    if (remaining <= 0) return error.Timeout;
+    const capped = deadline(io);
+    const until = if (original.raw.durationTo(capped.raw).toNanoseconds() > 0) original else capped;
     paths.verifySocketPath(allocator, socket_path) catch |err| switch (err) {
         error.PathOpenFailed => return error.DaemonUnavailable,
         else => return err,
     };
-    const until = deadlineAfter(io, timeout_ms);
+    if (until.durationFromNow(io).raw.toMilliseconds() <= 0) return error.Timeout;
     const fd = try connect(io, socket_path, until);
     defer _ = c.close(fd);
     try writeFrame(io, fd, payload, until);
     return readFrame(io, allocator, fd, until);
+}
+
+test "expired original client deadline refuses before socket metadata or IO" {
+    const original = std.Io.Clock.Timestamp.fromNow(std.testing.io, .{ .clock = .awake, .raw = .fromMilliseconds(-1) });
+    try std.testing.expectError(error.Timeout, exchangeUntil(std.testing.io, std.testing.allocator, "/not-an-authorized-socket", "never-issued", original));
 }
 
 const ControlConnection = struct {
@@ -458,9 +474,20 @@ fn worker(pool: *Pool) std.Io.Cancelable!void {
 }
 
 pub fn run(io: std.Io, allocator: std.mem.Allocator, locations: paths.Locations) !void {
+    return runConfigured(io, allocator, locations, null);
+}
+
+pub fn runWithDeployment(io: std.Io, allocator: std.mem.Allocator, locations: paths.Locations, deployment: Engine.NativeDeploymentSelection) !void {
+    return runConfigured(io, allocator, locations, deployment);
+}
+
+fn runConfigured(io: std.Io, allocator: std.mem.Allocator, locations: paths.Locations, deployment: ?Engine.NativeDeploymentSelection) !void {
     var custody = try paths.Custody.acquire(allocator, locations);
     defer custody.deinit();
-    const engine = try Engine.openForInstance(io, allocator, locations.state, locations.instance);
+    const engine = if (deployment) |configured|
+        try Engine.openForInstanceWithDeployment(io, allocator, locations.state, locations.instance, configured)
+    else
+        try Engine.openForInstance(io, allocator, locations.state, locations.instance);
     defer engine.deinit();
     try serve(io, allocator, locations, custody, engine);
 }
@@ -479,7 +506,29 @@ pub fn stopForTest() !void {
     stopping.store(true, .release);
 }
 
+fn dispatchClaude(context: *anyopaque, allocator: std.mem.Allocator, payload: []const u8, until: std.Io.Clock.Timestamp) ![]u8 {
+    const engine: *Engine = @ptrCast(@alignCast(context));
+    return engine.dispatchUntil(allocator, payload, .adapter, until);
+}
+
+fn startClaudeProxy(io: std.Io, allocator: std.mem.Allocator, locations: paths.Locations, engine: *Engine) !?*claude_proxy.Server {
+    const capability = paths.readCapability(allocator, locations.state, "claude") catch |err| switch (err) {
+        error.AdapterNotInstalled => return null,
+        else => return err,
+    };
+    defer {
+        std.crypto.secureZero(u8, capability);
+        allocator.free(capability);
+    }
+    if (capability.len != 64) return error.InvalidAdapterCapability;
+    var retained: [64]u8 = undefined;
+    @memcpy(&retained, capability);
+    return try claude_proxy.start(io, allocator, .{ .context = engine, .call = dispatchClaude }, retained, paths.claudePort(locations.state));
+}
+
 fn serve(io: std.Io, allocator: std.mem.Allocator, locations: paths.Locations, custody: paths.Custody, engine: *Engine) !void {
+    const claude_server = try startClaudeProxy(io, allocator, locations, engine);
+    defer if (claude_server) |server| server.deinit();
     const socket_names = [_][:0]const u8{ "control.sock", "browser.sock", "adapter.sock" };
     const socket_paths = [_][]const u8{ locations.control, locations.browser, locations.adapter };
     const channels = [_]Channel{ .control, .browser, .adapter };

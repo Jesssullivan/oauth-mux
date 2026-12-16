@@ -17,6 +17,15 @@ import time
 import uuid
 
 
+def graph_input_selected(repository, relative):
+    path = Path(relative)
+    return (path.name in {'BUILD', 'BUILD.bazel', 'MODULE.bazel', 'MODULE.bazel.lock',
+            'WORKSPACE', 'WORKSPACE.bazel', 'flake.nix', 'flake.lock', '.bazelignore',
+            '.bazelrc', '.bazelversion'}
+        or path.suffix in ('.bzl', '.nix')
+        or (relative.parts[0] == 'tools' and path.suffix in ('.py', '.json', '.patch', '.zig', '.h')))
+
+
 def graph_digest(repository):
     """Bind graph definitions/tool rule sources, leaving action data to Bazel.
 
@@ -28,9 +37,6 @@ def graph_digest(repository):
     deadline = time.monotonic() + 15
     traversed = 0
     path_bytes = 0
-    fixed = {'BUILD', 'BUILD.bazel', 'MODULE.bazel', 'MODULE.bazel.lock',
-             'WORKSPACE', 'WORKSPACE.bazel', 'flake.nix', 'flake.lock',
-             '.bazelrc', '.bazelversion'}
     output_links = {'bazel-bin', 'bazel-out', 'bazel-testlogs', 'bazel-' + repository.name}
     for directory, subdirs, files in os.walk(repository, followlinks=False):
         traversed += len(subdirs) + len(files)
@@ -39,19 +45,20 @@ def graph_digest(repository):
         # Root .direnv is operator shell state, never a declared repository
         # graph input. Nested directories with this name are not exempted.
         excluded = {'.git'} | ({'.direnv'} if Path(directory) == repository else set())
-        if any((Path(directory) / name).is_symlink() for name in subdirs
-               if name not in excluded and not (Path(directory) == repository and name in output_links)):
-            raise ValueError('external symlink directories cannot establish a complete graph binding')
+        symlink_directories = [name for name in subdirs
+            if name not in excluded and not (Path(directory) == repository and name in output_links)
+            and (Path(directory) / name).is_symlink()]
+        if symlink_directories:
+            raise ValueError('external symlink directories cannot establish a complete graph binding: ' +
+                (Path(directory) / symlink_directories[0]).relative_to(repository).as_posix())
         subdirs[:] = sorted(name for name in subdirs if name not in excluded
                             and not (Path(directory) / name).is_symlink())
         for name in sorted(files):
             path = Path(directory) / name
             relative = path.relative_to(repository)
-            if (name in fixed or path.suffix in ('.bzl', '.nix')
-                    or (relative.parts[0] == 'tools' and path.suffix in
-                        ('.py', '.json', '.patch', '.zig', '.h'))):
+            if graph_input_selected(repository, relative):
                 if path.is_symlink():
-                    raise ValueError('graph inputs must not be mutable external symlinks')
+                    raise ValueError('graph inputs must not be mutable external symlinks: ' + relative.as_posix())
                 selected.append(relative.as_posix())
                 path_bytes += len(relative.as_posix().encode())
                 if len(selected) > 4096 or len(str(relative)) > 4096 or path_bytes > 128 * 1024:
@@ -65,12 +72,22 @@ def graph_digest(repository):
         descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
         with os.fdopen(descriptor, 'rb') as source:
             info = os.fstat(source.fileno())
-            if not stat.S_ISREG(info.st_mode) or info.st_size > 16 * 1024 * 1024:
-                raise ValueError('graph input must be a bounded regular file')
+            entry = os.stat(path, follow_symlinks=False)
+            identity = (info.st_dev, info.st_ino)
+            if (not stat.S_ISREG(info.st_mode) or info.st_size > 16 * 1024 * 1024
+                    or (entry.st_dev, entry.st_ino) != identity):
+                raise ValueError('graph input must be a stable bounded regular file')
             content = source.read(16 * 1024 * 1024 + 1)
             total += len(content)
-            if len(content) > 16 * 1024 * 1024 or total > 64 * 1024 * 1024 or time.monotonic() > deadline:
+            after = os.fstat(source.fileno())
+            entry = os.stat(path, follow_symlinks=False)
+            if (len(content) > 16 * 1024 * 1024 or total > 64 * 1024 * 1024 or time.monotonic() > deadline):
                 raise ValueError('graph input exceeds bound')
+            if ((after.st_dev, after.st_ino) != identity
+                    or (entry.st_dev, entry.st_ino) != identity
+                    or (info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+                    != (after.st_size, after.st_mtime_ns, after.st_ctime_ns)):
+                raise ValueError('graph input changed during digest')
         digest.update(relative.encode() + b'\0' + hashlib.sha256(content).digest())
     return digest.hexdigest(), selected
 

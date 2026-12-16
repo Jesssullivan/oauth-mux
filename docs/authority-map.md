@@ -4,8 +4,15 @@ The October 2 native account-lifecycle reset governs the experimental successor.
 Ratification records existing user decisions and reviewed implementation choices;
 it does not mean shipped, supported or proven live.
 
+The [October 27 native-continuity sprint](plans/omux-native-continuity-sprint-2026-10-27.md)
+is the current execution plan, with its [source-custody note](agent-notes/2026-10-27-native-continuity-sprint.md).
+It preserves the native reset and full acceptance scope without inheriting older proof.
 The [October 5 integrated delivery sprint](plans/omux-integrated-delivery-sprint-2026-10-05.md)
-is the current implementation sequence. Its original fifteen-hour window ran
+preserves the original implementation sequence and full acceptance scope.
+The [October 11 product reality and work order](agent-notes/2026-10-11-product-reality-and-work-order.md)
+is the dated operational pointer; its [audit index](agent-notes/2026-10-11-product-reality-reattachment-index.json)
+pins the independent review scope. The [October 10 checkpoint](agent-notes/2026-10-10-native-peer-lifecycle-implementation.md#october-10-post-cleanup-operational-checkpoint)
+retains its original evidence. The original fifteen-hour window ran
 from `2026-10-05T04:03:36Z` to `2026-10-05T19:03:36Z`; resumed work preserves
 that clock and all historical results. The October 6 user-ratified five-hour
 continuation ran from **20:13:12 UTC October 6** to **01:13:12 UTC October 7**.
@@ -58,6 +65,7 @@ The [charter](product/charter.md), [user stories](product/user-stories.md),
 [recorded ADRs](decisions/README.md) elaborate the reset. The
 [lifecycle/custody contract](spec/native-lifecycle-and-custody.md),
 [native adapter contract](spec/native-adapter-contract.md),
+[browser acquisition contract](spec/browser-acquisition-contract.md),
 [threat model](security/native-account-threat-model.md),
 [service objectives](reliability/service-objectives.md),
 [operations runbook](runbooks/native-operations.md) and
@@ -82,8 +90,8 @@ Deleted text remains recoverable from baseline
 `f5f83c1ad99c2920de6759791b327a99a02a2ec5` and release history.
 
 Reviewed data under `docs/evidence/`, `test/evidence/` and `test/fixtures/` remains
-unchanged. The historical stable release is v0.1.15; this uncommitted reset does
-not replace its published artifacts. Removed Just, Zig-build, wrapper and GF
+unchanged. The historical stable release is v0.1.15; this committed but unshipped
+reset does not replace its published artifacts. Removed Just, Zig-build, wrapper and GF
 dispatch commands are not actionable. Every current execution uses locked Nix
 tools through Bazel/Bazelisk, locally by default.
 
